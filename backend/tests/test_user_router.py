@@ -75,3 +75,153 @@ def test_register_duplicate_email(client):
 
     assert first_response.status_code == 201
     assert second_response.status_code == 409
+
+
+def test_login_user(client):
+    client.post(
+        "/auth/register",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert "access_token" in data
+    assert data["token_type"] == "bearer"
+
+
+def test_login_with_incorrect_password(client):
+    client.post(
+        "/auth/register",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "WrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Incorrect phone number or password."
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_login_with_unknown_phone_number(client):
+    response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Incorrect phone number or password."
+
+
+def test_login_rejects_invalid_request(client):
+    response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_get_current_user(client):
+    client.post(
+        "/auth/register",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    login_response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    token = login_response.json()["access_token"]
+
+    response = client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["phone_number"] == "+251912345678"
+    assert "password_hash" not in response.json()
+
+
+def test_get_current_user_without_token(client):
+    response = client.get("/auth/me")
+
+    assert response.status_code == 401
+
+
+def test_get_current_user_with_invalid_token(client):
+    response = client.get(
+        "/auth/me",
+        headers={"Authorization": "Bearer invalid.token.here"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_deactivated_user_cannot_use_existing_token(client, db_session):
+    from sqlalchemy import select
+
+    from app.modules.users.models import User
+
+    client.post(
+        "/auth/register",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    login_response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    token = login_response.json()["access_token"]
+
+    user = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    user.is_active = False
+    db_session.commit()
+
+    response = client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 401

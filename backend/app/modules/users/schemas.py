@@ -32,6 +32,7 @@ class UserRegister(BaseModel):
 
         return value
 
+
 class UserResponse(BaseModel):
     id: UUID
     phone_number: str
@@ -39,3 +40,20 @@ class UserResponse(BaseModel):
     is_active: bool
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class UserLogin(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    phone_number: str
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("phone_number")
+    @classmethod
+    def validate_phone_number(cls, value: str) -> str:
+        return normalize_phone_number(value)

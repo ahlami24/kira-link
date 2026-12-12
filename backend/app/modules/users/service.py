@@ -1,13 +1,25 @@
+import secrets
+
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.security import hash_password
+from app.core.security import (
+    create_access_token,
+    hash_password,
+    verify_password,
+)
 from app.modules.users.models import User
-from app.modules.users.schemas import UserRegister
+from app.modules.users.schemas import UserLogin, UserRegister
+
+DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
 
 
 class DuplicateUserError(Exception):
+    pass
+
+
+class InvalidCredentialsError(Exception):
     pass
 
 
@@ -41,3 +53,18 @@ def register_user(db: Session, user_data: UserRegister) -> User:
     db.refresh(user)
 
     return user
+
+
+def login_user(db: Session, user_data: UserLogin) -> str:
+    user = db.scalar(select(User).where(User.phone_number == user_data.phone_number))
+
+    if user is None:
+        verify_password(user_data.password, DUMMY_PASSWORD_HASH)
+        raise InvalidCredentialsError("Incorrect phone number or password.")
+
+    password_valid = verify_password(user_data.password, user.password_hash)
+
+    if not user.is_active or not password_valid:
+        raise InvalidCredentialsError("Incorrect phone number or password.")
+
+    return create_access_token(str(user.id))
