@@ -4,14 +4,14 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 
 from app.core.config import settings
-from app.core.database import Base
+from app.modules.users.models import User
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = Base.metadata
+target_metadata = User.metadata
 
 
 def run_migrations_offline() -> None:
