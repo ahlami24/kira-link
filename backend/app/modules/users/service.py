@@ -10,12 +10,24 @@ from app.core.security import (
     verify_password,
 )
 from app.modules.users.models import User
-from app.modules.users.schemas import UserLogin, UserRegister
+from app.modules.users.schemas import (
+    UserLogin,
+    UserProfileUpdate,
+    UserRegister,
+)
 
 DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
 
 
 class DuplicateUserError(Exception):
+    pass
+
+
+class DuplicateEmailError(Exception):
+    pass
+
+
+class EmptyProfileUpdateError(Exception):
     pass
 
 
@@ -69,3 +81,44 @@ def login_user(db: Session, user_data: UserLogin) -> str:
         raise InvalidCredentialsError("Incorrect phone number or password.")
 
     return create_access_token(str(user.id))
+
+
+def update_user_profile(
+    db: Session,
+    user: User,
+    user_data: UserProfileUpdate,
+) -> User:
+    updates = user_data.model_dump(exclude_unset=True)
+
+    if not updates:
+        raise EmptyProfileUpdateError("No profile fields provided.")
+
+    if "email" in updates and updates["email"] is not None:
+        existing_user = db.scalar(
+            select(User).where(
+                User.email == updates["email"],
+                User.id != user.id,
+            )
+        )
+
+        if existing_user:
+            raise DuplicateEmailError("Email is already registered.")
+
+    for field, value in updates.items():
+        setattr(user, field, value)
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        original_error = exc.orig
+        constraint_name = getattr(
+            getattr(original_error, "diag", None), "constraint_name", None
+        )
+        if constraint_name == "uq_users_email":
+            raise DuplicateEmailError("Email is already registered.") from exc
+        raise
+
+    db.refresh(user)
+
+    return user

@@ -1,12 +1,15 @@
 import pytest
 
 from app.core.security import decode_access_token, verify_password
-from app.modules.users.schemas import UserLogin, UserRegister
+from app.modules.users.schemas import UserLogin, UserProfileUpdate, UserRegister
 from app.modules.users.service import (
+    DuplicateEmailError,
     DuplicateUserError,
+    EmptyProfileUpdateError,
     InvalidCredentialsError,
     login_user,
     register_user,
+    update_user_profile,
 )
 
 
@@ -157,3 +160,114 @@ def test_reject_login_for_inactive_user(db_session):
 
     with pytest.raises(InvalidCredentialsError):
         login_user(db_session, login_data)
+
+
+def test_update_user_full_name(db_session):
+    registration_data = UserRegister(
+        full_name="Old Name",
+        phone_number="0912345678",
+        password="securepass123",
+    )
+    user = register_user(db_session, registration_data)
+
+    update_data = UserProfileUpdate(full_name="New Name")
+
+    updated_user = update_user_profile(db_session, user, update_data)
+
+    assert updated_user.full_name == "New Name"
+    assert updated_user.phone_number == "+251912345678"
+
+
+def test_update_user_email(db_session):
+    registration_data = UserRegister(
+        full_name="Abdulaziz Abdurahman",
+        phone_number="0912345678",
+        password="securepass123",
+    )
+    user = register_user(db_session, registration_data)
+
+    update_data = UserProfileUpdate(email="NEW@EXAMPLE.COM")
+
+    updated_user = update_user_profile(db_session, user, update_data)
+
+    assert updated_user.email == "new@example.com"
+    assert updated_user.full_name == "Abdulaziz Abdurahman"
+
+
+def test_update_user_full_name_and_email(db_session):
+    registration_data = UserRegister(
+        full_name="Old Name",
+        phone_number="0912345678",
+        password="securepass123",
+    )
+    user = register_user(db_session, registration_data)
+
+    update_data = UserProfileUpdate(
+        full_name="New Name",
+        email="new@example.com",
+    )
+
+    updated_user = update_user_profile(db_session, user, update_data)
+
+    assert updated_user.full_name == "New Name"
+    assert updated_user.email == "new@example.com"
+
+
+def test_update_user_can_clear_email(db_session):
+    registration_data = UserRegister(
+        full_name="Abdulaziz Abdurahman",
+        phone_number="0912345678",
+        email="old@example.com",
+        password="securepass123",
+    )
+    user = register_user(db_session, registration_data)
+
+    update_data = UserProfileUpdate(email=None)
+
+    updated_user = update_user_profile(db_session, user, update_data)
+
+    assert updated_user.email is None
+
+
+def test_reject_duplicate_profile_email(db_session):
+    first_user = register_user(
+        db_session,
+        UserRegister(
+            full_name="First User",
+            phone_number="0912345678",
+            email="first@example.com",
+            password="securepass123",
+        ),
+    )
+    register_user(
+        db_session,
+        UserRegister(
+            full_name="Second User",
+            phone_number="0912345679",
+            email="second@example.com",
+            password="securepass123",
+        ),
+    )
+
+    update_data = UserProfileUpdate(email="second@example.com")
+
+    with pytest.raises(DuplicateEmailError):
+        update_user_profile(db_session, first_user, update_data)
+
+    assert first_user.email == "first@example.com"
+
+
+def test_reject_empty_profile_update(db_session):
+    user = register_user(
+        db_session,
+        UserRegister(
+            full_name="Abdulaziz Abdurahman",
+            phone_number="0912345678",
+            password="securepass123",
+        ),
+    )
+
+    update_data = UserProfileUpdate()
+
+    with pytest.raises(EmptyProfileUpdateError):
+        update_user_profile(db_session, user, update_data)

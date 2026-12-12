@@ -233,3 +233,156 @@ def test_deactivated_user_cannot_use_existing_token(client, db_session):
     )
 
     assert response.status_code == 401
+
+
+def test_update_current_user_profile(client):
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "Old Name",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    login_response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    token = login_response.json()["access_token"]
+
+    response = client.patch(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "full_name": "New Name",
+            "email": "NEW@example.com",
+        },
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["full_name"] == "New Name"
+    assert data["email"] == "new@example.com"
+    assert data["phone_number"] == "+251912345678"
+    assert "password_hash" not in data
+    assert "is_admin" not in data
+
+
+def test_update_profile_without_token(client):
+    response = client.patch(
+        "/users/me",
+        json={"full_name": "New Name"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_update_profile_rejects_protected_fields(client):
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "Old Name",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    login_response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    token = login_response.json()["access_token"]
+
+    response = client.patch(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "full_name": "New Name",
+            "is_admin": True,
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_update_profile_with_empty_payload(client):
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "Old Name",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    login_response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    token = login_response.json()["access_token"]
+
+    response = client.patch(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+        json={},
+    )
+
+    assert response.status_code == 422
+
+
+def test_update_profile_with_duplicate_email(client):
+    # Register two users
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "User One",
+            "phone_number": "+251911111111",
+            "email": "one@example.com",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "User Two",
+            "phone_number": "+251922222222",
+            "email": "two@example.com",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    # Login as the first user
+    login_response = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "+251911111111",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    token = login_response.json()["access_token"]
+
+    # Try to use the second user's email
+    response = client.patch(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"email": "two@example.com"},
+    )
+
+    assert response.status_code == 409

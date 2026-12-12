@@ -67,3 +67,32 @@ class UserLogin(BaseModel):
     @classmethod
     def validate_phone_number(cls, value: str) -> str:
         return normalize_phone_number(value)
+
+
+class UserProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str | None = Field(default=None, min_length=1, max_length=150)
+    email: EmailStr | None = None
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, value: str | None) -> str | None:
+        if value is None:
+            raise ValueError("Full name cannot be null")
+
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Full name cannot be empty")
+
+        return value
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, value):
+        if isinstance(value, str):
+            value = value.strip().lower()
+            return value or None
+
+        return value
