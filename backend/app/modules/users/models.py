@@ -29,6 +29,11 @@ class User(Base):
         default=uuid.uuid4,
     )
 
+    full_name: Mapped[str] = mapped_column(
+        String(150),
+        nullable=False,
+    )
+
     phone_number: Mapped[str] = mapped_column(
         String(20),
         nullable=False,

@@ -12,6 +12,7 @@ from app.modules.users.service import (
 
 def test_register_user_successfully(db_session):
     user_data = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345678",
         email="user@example.com",
         password="securepass123",
@@ -28,11 +29,13 @@ def test_register_user_successfully(db_session):
 
 def test_reject_duplicate_phone_number(db_session):
     first_user = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345678",
         password="securepass123",
     )
 
     second_user = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="+251912345678",
         password="anotherpass123",
     )
@@ -45,12 +48,14 @@ def test_reject_duplicate_phone_number(db_session):
 
 def test_reject_duplicate_email(db_session):
     first_user = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345678",
         email="user@example.com",
         password="securepass123",
     )
 
     second_user = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345679",
         email="user@example.com",
         password="anotherpass123",
@@ -64,11 +69,13 @@ def test_reject_duplicate_email(db_session):
 
 def test_register_multiple_users_without_email(db_session):
     first_user = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345678",
         password="securepass123",
     )
 
     second_user = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345679",
         password="anotherpass123",
     )
@@ -83,6 +90,7 @@ def test_register_multiple_users_without_email(db_session):
 
 def test_login_user_successfully(db_session):
     registration_data = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345678",
         password="securepass123",
     )
@@ -102,6 +110,7 @@ def test_login_user_successfully(db_session):
 
 def test_reject_login_with_incorrect_password(db_session):
     registration_data = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345678",
         password="securepass123",
     )
@@ -132,6 +141,7 @@ def test_reject_login_with_unknown_phone_number(db_session):
 
 def test_reject_login_for_inactive_user(db_session):
     registration_data = UserRegister(
+        full_name="Abdulaziz Abdurahman",
         phone_number="0912345678",
         password="securepass123",
     )

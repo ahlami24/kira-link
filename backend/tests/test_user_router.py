@@ -22,6 +22,7 @@ def test_register_user(client):
     response = client.post(
         "/auth/register",
         json={
+            "full_name": "Abdulaziz Abdurahman",
             "phone_number": "0912345678",
             "email": "user@example.com",
             "password": "SecurePass123!",
@@ -43,6 +44,7 @@ def test_register_user(client):
 
 def test_register_duplicate_phone(client):
     payload = {
+        "full_name": "Abdulaziz Abdurahman",
         "phone_number": "0912345678",
         "password": "SecurePass123!",
     }
@@ -58,6 +60,7 @@ def test_register_duplicate_email(client):
     first_response = client.post(
         "/auth/register",
         json={
+            "full_name": "Abdulaziz Abdurahman",
             "phone_number": "0912345678",
             "email": "user@example.com",
             "password": "SecurePass123!",
@@ -67,6 +70,7 @@ def test_register_duplicate_email(client):
     second_response = client.post(
         "/auth/register",
         json={
+            "full_name": "Abdulaziz Abdurahman",
             "phone_number": "0912345679",
             "email": "user@example.com",
             "password": "SecurePass123!",
@@ -81,6 +85,7 @@ def test_login_user(client):
     client.post(
         "/auth/register",
         json={
+            "full_name": "Abdulaziz Abdurahman",
             "phone_number": "0912345678",
             "password": "SecurePass123!",
         },
@@ -106,6 +111,7 @@ def test_login_with_incorrect_password(client):
     client.post(
         "/auth/register",
         json={
+            "full_name": "Abdulaziz Abdurahman",
             "phone_number": "0912345678",
             "password": "SecurePass123!",
         },
@@ -152,6 +158,7 @@ def test_get_current_user(client):
     client.post(
         "/auth/register",
         json={
+            "full_name": "Abdulaziz Abdurahman",
             "phone_number": "0912345678",
             "password": "SecurePass123!",
         },
@@ -200,6 +207,7 @@ def test_deactivated_user_cannot_use_existing_token(client, db_session):
     client.post(
         "/auth/register",
         json={
+            "full_name": "Abdulaziz Abdurahman",
             "phone_number": "0912345678",
             "password": "SecurePass123!",
         },

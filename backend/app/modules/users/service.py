@@ -35,6 +35,7 @@ def register_user(db: Session, user_data: UserRegister) -> User:
         raise DuplicateUserError("Phone number or email is already registered.")
 
     user = User(
+        full_name=user_data.full_name,
         phone_number=user_data.phone_number,
         email=user_data.email,
         password_hash=hash_password(user_data.password),
