@@ -12,19 +12,15 @@ class DuplicateUserError(Exception):
 
 
 def register_user(db: Session, user_data: UserRegister) -> User:
-    existing_user = db.scalar(
-        select(User).where(
-            or_(
-                User.phone_number == user_data.phone_number,
-                User.email == user_data.email,
-            )
-        )
-    )
+    conditions = [User.phone_number == user_data.phone_number]
+
+    if user_data.email is not None:
+        conditions.append(User.email == user_data.email)
+
+    existing_user = db.scalar(select(User).where(or_(*conditions)))
 
     if existing_user:
-        raise DuplicateUserError(
-            "Phone number or email is already registered."
-        )
+        raise DuplicateUserError("Phone number or email is already registered.")
 
     user = User(
         phone_number=user_data.phone_number,

@@ -58,3 +58,22 @@ def test_reject_duplicate_email(db_session):
 
     with pytest.raises(DuplicateUserError):
         register_user(db_session, second_user)
+
+
+def test_register_multiple_users_without_email(db_session):
+    first_user = UserRegister(
+        phone_number="0912345678",
+        password="securepass123",
+    )
+
+    second_user = UserRegister(
+        phone_number="0912345679",
+        password="anotherpass123",
+    )
+
+    first_registered = register_user(db_session, first_user)
+    second_registered = register_user(db_session, second_user)
+
+    assert first_registered.email is None
+    assert second_registered.email is None
+    assert first_registered.id != second_registered.id
