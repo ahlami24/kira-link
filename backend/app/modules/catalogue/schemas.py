@@ -1,0 +1,115 @@
+import re
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+SupportedLocale = Literal["en", "om", "am"]
+
+
+class TranslationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    locale: SupportedLocale
+    label: str = Field(min_length=1, max_length=150)
+
+    @field_validator("label")
+    @classmethod
+    def normalize_label(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Translation label cannot be empty.")
+
+        return value
+
+
+class TranslationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    locale: SupportedLocale
+    label: str
+
+
+class PropertyCategoryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    slug: str
+    translations: list[TranslationResponse]
+
+
+class PropertyTypeResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    category_id: UUID
+    slug: str
+    translations: list[TranslationResponse]
+
+
+def validate_unique_locales(
+    translations: list[TranslationCreate],
+) -> list[TranslationCreate]:
+    locales = [translation.locale for translation in translations]
+
+    if len(locales) != len(set(locales)):
+        raise ValueError("Each locale can only appear once.")
+
+    return translations
+
+
+class PropertyCategoryCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(min_length=1, max_length=100)
+    translations: list[TranslationCreate] = Field(min_length=1)
+
+    @field_validator("slug")
+    @classmethod
+    def normalize_slug(cls, value: str) -> str:
+        value = value.strip().lower()
+
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value):
+            raise ValueError(
+                "Slug must be lowercase, letters, numbers, "
+                "and single hyphens between words."
+            )
+
+        return value
+
+    @field_validator("translations")
+    @classmethod
+    def check_unique_locales(
+        cls,
+        value: list[TranslationCreate],
+    ) -> list[TranslationCreate]:
+        return validate_unique_locales(value)
+
+
+class PropertyTypeCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(min_length=1, max_length=100)
+    translations: list[TranslationCreate] = Field(min_length=1)
+
+    @field_validator("slug")
+    @classmethod
+    def normalize_slug(cls, value: str) -> str:
+        value = value.strip().lower()
+
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value):
+            raise ValueError(
+                "Slug must be lowercase, letters, numbers, "
+                "and single hyphens between words."
+            )
+
+        return value
+
+    @field_validator("translations")
+    @classmethod
+    def check_unique_locales(
+        cls,
+        value: list[TranslationCreate],
+    ) -> list[TranslationCreate]:
+        return validate_unique_locales(value)

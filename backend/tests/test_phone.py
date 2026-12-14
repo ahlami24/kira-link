@@ -19,6 +19,7 @@ def test_rejects_invalid_phone_number():
     with pytest.raises(ValueError):
         normalize_phone_number("12345")
 
+
 def test_rejects_invalid_ethiopian_number():
     with pytest.raises(ValueError):
-        normalize_phone_number("09123456789")  
+        normalize_phone_number("09123456789")

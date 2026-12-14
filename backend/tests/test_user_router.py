@@ -1,8 +1,19 @@
+from uuid import UUID, uuid4
+
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app.core.database import get_db
 from app.main import app
+from app.modules.catalogue.models import PropertyCategory
+from app.modules.catalogue.schemas import (
+    PropertyCategoryCreate,
+    PropertyTypeCreate,
+    TranslationCreate,
+)
+from app.modules.catalogue.service import create_category, create_property_type
+from app.modules.users.models import User
 
 
 @pytest.fixture
@@ -386,3 +397,496 @@ def test_update_profile_with_duplicate_email(client):
     )
 
     assert response.status_code == 409
+
+
+def test_list_categories(client, db_session):
+    create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+                TranslationCreate(locale="om", label="Mana jireenyaa"),
+            ],
+        ),
+    )
+
+    response = client.get("/catalogue/categories")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert len(data) == 1
+    assert data[0]["slug"] == "residential"
+
+    translations = {
+        translation["locale"]: translation["label"]
+        for translation in data[0]["translations"]
+    }
+
+    assert translations["en"] == "Residential"
+    assert translations["om"] == "Mana jireenyaa"
+
+
+def test_list_property_types(client, db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+                TranslationCreate(locale="om", label="Mana jireenyaa"),
+            ],
+        ),
+    )
+
+    response = client.get(f"/catalogue/categories/{category.id}/types")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert len(data) == 1
+    assert data[0]["slug"] == "apartment"
+    assert data[0]["category_id"] == str(category.id)
+
+    translations = {
+        translation["locale"]: translation["label"]
+        for translation in data[0]["translations"]
+    }
+
+    assert translations["en"] == "Apartment"
+    assert translations["om"] == "Mana jireenyaa"
+
+
+def test_list_property_types_returns_404_for_unknown_category(client):
+    response = client.get(f"/catalogue/categories/{uuid4()}/types")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Category not found."
+
+
+def test_admin_can_create_category(client, db_session):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    token = login.json()["access_token"]
+
+    response = client.post(
+        "/catalogue/categories",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "slug": "residential",
+            "translations": [
+                {"locale": "en", "label": "Residential"},
+                {"locale": "om", "label": "Mana jireenyaa"},
+            ],
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["slug"] == "residential"
+    assert len(response.json()["translations"]) == 2
+
+
+def test_regular_user_cannot_create_category(client):
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "Regular User",
+            "phone_number": "0912345679",
+            "password": "SecurePass123!",
+        },
+    )
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345679",
+            "password": "SecurePass123!",
+        },
+    )
+    token = login.json()["access_token"]
+
+    response = client.post(
+        "/catalogue/categories",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "slug": "residential",
+            "translations": [
+                {"locale": "en", "label": "Residential"},
+            ],
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_unauthenticated_user_cannot_create_category(client):
+    response = client.post(
+        "/catalogue/categories",
+        json={
+            "slug": "residential",
+            "translations": [
+                {"locale": "en", "label": "Residential"},
+            ],
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_admin_cannot_create_duplicate_category_slug(client, db_session):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    token = login.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    payload = {
+        "slug": "residential",
+        "translations": [
+            {"locale": "en", "label": "Residential"},
+        ],
+    }
+
+    first_response = client.post(
+        "/catalogue/categories",
+        headers=headers,
+        json=payload,
+    )
+    second_response = client.post(
+        "/catalogue/categories",
+        headers=headers,
+        json=payload,
+    )
+
+    assert first_response.status_code == 201
+    assert second_response.status_code == 409
+
+
+def test_admin_can_create_property_type(client, db_session):
+    # Register and promote a user to admin.
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    # Authenticate the admin.
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    token = login.json()["access_token"]
+
+    # Create a parent category.
+    category_response = client.post(
+        "/catalogue/categories",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "slug": "residential",
+            "translations": [
+                {"locale": "en", "label": "Residential"},
+            ],
+        },
+    )
+    assert category_response.status_code == 201
+
+    category_id = category_response.json()["id"]
+
+    # Create a property type under that category.
+    response = client.post(
+        f"/catalogue/categories/{category_id}/types",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "slug": "apartment",
+            "translations": [
+                {"locale": "en", "label": "Apartment"},
+                {"locale": "om", "label": "Apartimantii"},
+            ],
+        },
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+    assert data["category_id"] == category_id
+    assert data["slug"] == "apartment"
+    assert len(data["translations"]) == 2
+
+
+def test_admin_cannot_create_duplicate_property_type_slug(
+    client,
+    db_session,
+):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    token = login.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    category_response = client.post(
+        "/catalogue/categories",
+        headers=headers,
+        json={
+            "slug": "residential",
+            "translations": [
+                {"locale": "en", "label": "Residential"},
+            ],
+        },
+    )
+    assert category_response.status_code == 201
+
+    category_id = category_response.json()["id"]
+
+    type_data = {
+        "slug": "apartment",
+        "translations": [
+            {"locale": "en", "label": "Apartment"},
+        ],
+    }
+
+    first_response = client.post(
+        f"/catalogue/categories/{category_id}/types",
+        headers=headers,
+        json=type_data,
+    )
+    assert first_response.status_code == 201
+
+    duplicate_response = client.post(
+        f"/catalogue/categories/{category_id}/types",
+        headers=headers,
+        json=type_data,
+    )
+
+    assert duplicate_response.status_code == 409
+
+
+def test_regular_user_cannot_create_property_type(client):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Regular User",
+            "phone_number": "0912345679",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345679",
+            "password": "SecurePass123!",
+        },
+    )
+    token = login.json()["access_token"]
+
+    response = client.post(
+        "/catalogue/categories/00000000-0000-0000-0000-000000000001/types",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "slug": "apartment",
+            "translations": [
+                {"locale": "en", "label": "Apartment"},
+            ],
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_unauthenticated_user_cannot_create_property_type(client):
+    response = client.post(
+        "/catalogue/categories/00000000-0000-0000-0000-000000000001/types",
+        json={
+            "slug": "apartment",
+            "translations": [
+                {"locale": "en", "label": "Apartment"},
+            ],
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_admin_cannot_create_property_type_for_unknown_category(
+    client,
+    db_session,
+):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    token = login.json()["access_token"]
+
+    unknown_category_id = "00000000-0000-0000-0000-000000000001"
+
+    response = client.post(
+        f"/catalogue/categories/{unknown_category_id}/types",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "slug": "apartment",
+            "translations": [
+                {"locale": "en", "label": "Apartment"},
+            ],
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == ("Category does not exist or is inactive.")
+
+
+def test_admin_cannot_create_property_type_for_inactive_category(
+    client,
+    db_session,
+):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    token = login.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    category_response = client.post(
+        "/catalogue/categories",
+        headers=headers,
+        json={
+            "slug": "residential",
+            "translations": [
+                {"locale": "en", "label": "Residential"},
+            ],
+        },
+    )
+    assert category_response.status_code == 201
+
+    category_id = UUID(category_response.json()["id"])
+
+    category = db_session.get(PropertyCategory, category_id)
+    category.is_active = False
+    db_session.commit()
+
+    response = client.post(
+        f"/catalogue/categories/{category_id}/types",
+        headers=headers,
+        json={
+            "slug": "apartment",
+            "translations": [
+                {"locale": "en", "label": "Apartment"},
+            ],
+        },
+    )
+
+    assert response.status_code == 404

@@ -32,6 +32,7 @@ def create_access_token(user_id: str) -> str:
         algorithm=settings.JWT_ALGORITHM,
     )
 
+
 def decode_access_token(token: str) -> dict:
     return jwt.decode(
         token,

@@ -1,0 +1,99 @@
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.dependencies import get_current_admin
+from app.modules.catalogue.schemas import (
+    PropertyCategoryCreate,
+    PropertyCategoryResponse,
+    PropertyTypeCreate,
+    PropertyTypeResponse,
+)
+from app.modules.catalogue.service import (
+    CategoryNotFoundError,
+    DuplicateCategorySlugError,
+    DuplicatePropertyTypeSlugError,
+    InvalidCategoryError,
+    create_category,
+    create_property_type,
+    get_active_categories,
+    get_active_property_types,
+)
+
+router = APIRouter(
+    prefix="/catalogue",
+    tags=["Property Catalogue"],
+)
+
+
+@router.get(
+    "/categories",
+    response_model=list[PropertyCategoryResponse],
+)
+def list_categories(
+    db: Session = Depends(get_db),
+):
+    return get_active_categories(db)
+
+
+@router.get(
+    "/categories/{category_id}/types",
+    response_model=list[PropertyTypeResponse],
+)
+def list_property_types(
+    category_id: UUID,
+    db: Session = Depends(get_db),
+):
+    try:
+        return get_active_property_types(db, category_id)
+    except CategoryNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/categories",
+    response_model=PropertyCategoryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_category_endpoint(
+    category_data: PropertyCategoryCreate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return create_category(db, category_data)
+    except DuplicateCategorySlugError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/categories/{category_id}/types",
+    response_model=PropertyTypeResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_property_type_endpoint(
+    category_id: UUID,
+    type_data: PropertyTypeCreate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return create_property_type(db, category_id, type_data)
+    except InvalidCategoryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except DuplicatePropertyTypeSlugError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
