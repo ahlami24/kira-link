@@ -12,7 +12,11 @@ from app.modules.catalogue.models import (
 )
 from app.modules.catalogue.schemas import (
     PropertyCategoryCreate,
+    PropertyCategoryStatusUpdate,
+    PropertyCategoryUpdate,
     PropertyTypeCreate,
+    PropertyTypeStatusUpdate,
+    PropertyTypeUpdate,
 )
 
 
@@ -29,6 +33,10 @@ class InvalidCategoryError(Exception):
 
 
 class CategoryNotFoundError(Exception):
+    pass
+
+
+class PropertyTypeNotFoundError(Exception):
     pass
 
 
@@ -77,6 +85,70 @@ def create_category(
                 "Property category slug already exists."
             ) from exc
 
+        raise
+
+    db.refresh(category)
+
+    return category
+
+
+def update_category(
+    db: Session,
+    category_id: UUID,
+    category_data: PropertyCategoryUpdate,
+) -> PropertyCategory:
+    category = db.scalar(
+        select(PropertyCategory)
+        .where(PropertyCategory.id == category_id)
+        .options(selectinload(PropertyCategory.translations))
+    )
+
+    if category is None:
+        raise CategoryNotFoundError("Category not found.")
+
+    try:
+        # Remove old translations first.
+        category.translations.clear()
+        db.flush()
+
+        # Add the replacement translations.
+        category.translations.extend(
+            [
+                CategoryTranslation(
+                    locale=translation.locale,
+                    label=translation.label,
+                )
+                for translation in category_data.translations
+            ]
+        )
+
+        db.commit()
+
+    except IntegrityError:
+        db.rollback()
+        raise
+
+    db.refresh(category)
+
+    return category
+
+
+def set_category_status(
+    db: Session,
+    category_id: UUID,
+    status_data: PropertyCategoryStatusUpdate,
+) -> PropertyCategory:
+    category = db.get(PropertyCategory, category_id)
+
+    if category is None:
+        raise CategoryNotFoundError("Category not found.")
+
+    category.is_active = status_data.is_active
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
         raise
 
     db.refresh(category)
@@ -134,6 +206,80 @@ def create_property_type(
                 "Property type slug already exists in this category."
             ) from exc
 
+        raise
+
+    db.refresh(property_type)
+
+    return property_type
+
+
+def update_property_type(
+    db: Session,
+    category_id: UUID,
+    property_type_id: UUID,
+    type_data: PropertyTypeUpdate,
+) -> PropertyType:
+    property_type = db.scalar(
+        select(PropertyType)
+        .where(
+            PropertyType.id == property_type_id,
+            PropertyType.category_id == category_id,
+        )
+        .options(selectinload(PropertyType.translations))
+    )
+
+    if property_type is None:
+        raise PropertyTypeNotFoundError("Property type not found.")
+
+    try:
+        # Remove old translations first.
+        property_type.translations.clear()
+        db.flush()
+
+        # Add the replacement translations.
+        property_type.translations.extend(
+            [
+                PropertyTypeTranslation(
+                    locale=translation.locale,
+                    label=translation.label,
+                )
+                for translation in type_data.translations
+            ]
+        )
+
+        db.commit()
+
+    except IntegrityError:
+        db.rollback()
+        raise
+
+    db.refresh(property_type)
+
+    return property_type
+
+
+def set_property_type_status(
+    db: Session,
+    category_id: UUID,
+    property_type_id: UUID,
+    status_data: PropertyTypeStatusUpdate,
+) -> PropertyType:
+    property_type = db.scalar(
+        select(PropertyType).where(
+            PropertyType.id == property_type_id,
+            PropertyType.category_id == category_id,
+        )
+    )
+
+    if property_type is None:
+        raise PropertyTypeNotFoundError("Property type not found.")
+
+    property_type.is_active = status_data.is_active
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
         raise
 
     db.refresh(property_type)

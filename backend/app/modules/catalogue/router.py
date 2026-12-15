@@ -8,18 +8,27 @@ from app.core.dependencies import get_current_admin
 from app.modules.catalogue.schemas import (
     PropertyCategoryCreate,
     PropertyCategoryResponse,
+    PropertyCategoryStatusUpdate,
+    PropertyCategoryUpdate,
     PropertyTypeCreate,
     PropertyTypeResponse,
+    PropertyTypeStatusUpdate,
+    PropertyTypeUpdate,
 )
 from app.modules.catalogue.service import (
     CategoryNotFoundError,
     DuplicateCategorySlugError,
     DuplicatePropertyTypeSlugError,
     InvalidCategoryError,
+    PropertyTypeNotFoundError,
     create_category,
     create_property_type,
     get_active_categories,
     get_active_property_types,
+    set_category_status,
+    set_property_type_status,
+    update_category,
+    update_property_type,
 )
 
 router = APIRouter(
@@ -74,6 +83,44 @@ def create_category_endpoint(
         ) from exc
 
 
+@router.patch(
+    "/categories/{category_id}",
+    response_model=PropertyCategoryResponse,
+)
+def update_category_endpoint(
+    category_id: UUID,
+    category_data: PropertyCategoryUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return update_category(db, category_id, category_data)
+    except CategoryNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.patch(
+    "/categories/{category_id}/status",
+    response_model=PropertyCategoryResponse,
+)
+def set_category_status_endpoint(
+    category_id: UUID,
+    status_data: PropertyCategoryStatusUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return set_category_status(db, category_id, status_data)
+    except CategoryNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
 @router.post(
     "/categories/{category_id}/types",
     response_model=PropertyTypeResponse,
@@ -95,5 +142,55 @@ def create_property_type_endpoint(
     except DuplicatePropertyTypeSlugError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.patch(
+    "/categories/{category_id}/types/{property_type_id}",
+    response_model=PropertyTypeResponse,
+)
+def update_property_type_endpoint(
+    category_id: UUID,
+    property_type_id: UUID,
+    type_data: PropertyTypeUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return update_property_type(
+            db,
+            category_id,
+            property_type_id,
+            type_data,
+        )
+    except PropertyTypeNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.patch(
+    "/categories/{category_id}/types/{property_type_id}/status",
+    response_model=PropertyTypeResponse,
+)
+def set_property_type_status_endpoint(
+    category_id: UUID,
+    property_type_id: UUID,
+    status_data: PropertyTypeStatusUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return set_property_type_status(
+            db,
+            category_id,
+            property_type_id,
+            status_data,
+        )
+    except PropertyTypeNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc

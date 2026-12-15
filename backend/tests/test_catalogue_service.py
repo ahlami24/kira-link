@@ -6,7 +6,11 @@ from sqlalchemy.exc import IntegrityError
 
 from app.modules.catalogue.schemas import (
     PropertyCategoryCreate,
+    PropertyCategoryStatusUpdate,
+    PropertyCategoryUpdate,
     PropertyTypeCreate,
+    PropertyTypeStatusUpdate,
+    PropertyTypeUpdate,
     TranslationCreate,
 )
 from app.modules.catalogue.service import (
@@ -14,10 +18,15 @@ from app.modules.catalogue.service import (
     DuplicateCategorySlugError,
     DuplicatePropertyTypeSlugError,
     InvalidCategoryError,
+    PropertyTypeNotFoundError,
     create_category,
     create_property_type,
     get_active_categories,
     get_active_property_types,
+    set_category_status,
+    set_property_type_status,
+    update_category,
+    update_property_type,
 )
 
 
@@ -44,6 +53,139 @@ def test_create_category_successfully(db_session):
     assert labels["en"] == "Residential"
     assert labels["om"] == "Mana jireenyaa"
     assert labels["am"] == "መኖሪያ"
+
+
+def test_update_category_replaces_translations(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+                TranslationCreate(locale="om", label="Mana jireenyaa"),
+            ],
+        ),
+    )
+
+    original_id = category.id
+
+    updated_category = update_category(
+        db_session,
+        category.id,
+        PropertyCategoryUpdate(
+            translations=[
+                TranslationCreate(locale="en", label="Housing"),
+                TranslationCreate(locale="am", label="መኖሪያ"),
+            ],
+        ),
+    )
+
+    assert updated_category.id == original_id
+    assert updated_category.slug == "residential"
+
+    translations = {
+        translation.locale: translation.label
+        for translation in updated_category.translations
+    }
+
+    assert translations == {
+        "en": "Housing",
+        "am": "መኖሪያ",
+    }
+
+
+def test_update_inactive_category(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    category.is_active = False
+    db_session.commit()
+
+    updated_category = update_category(
+        db_session,
+        category.id,
+        PropertyCategoryUpdate(
+            translations=[
+                TranslationCreate(locale="en", label="Housing"),
+            ],
+        ),
+    )
+
+    assert updated_category.is_active is False
+    assert updated_category.translations[0].label == "Housing"
+
+
+def test_update_nonexistent_category(db_session):
+    with pytest.raises(CategoryNotFoundError):
+        update_category(
+            db_session,
+            uuid.uuid4(),
+            PropertyCategoryUpdate(
+                translations=[
+                    TranslationCreate(locale="en", label="Residential"),
+                ],
+            ),
+        )
+
+
+def test_deactivate_category(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    updated_category = set_category_status(
+        db_session,
+        category.id,
+        PropertyCategoryStatusUpdate(is_active=False),
+    )
+
+    assert updated_category.id == category.id
+    assert updated_category.is_active is False
+
+
+def test_reactivate_category(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    category.is_active = False
+    db_session.commit()
+
+    updated_category = set_category_status(
+        db_session,
+        category.id,
+        PropertyCategoryStatusUpdate(is_active=True),
+    )
+
+    assert updated_category.is_active is True
+
+
+def test_set_status_for_nonexistent_category(db_session):
+    with pytest.raises(CategoryNotFoundError):
+        set_category_status(
+            db_session,
+            uuid.uuid4(),
+            PropertyCategoryStatusUpdate(is_active=False),
+        )
 
 
 def test_reject_duplicate_category_slug(db_session):
@@ -86,6 +228,113 @@ def test_create_property_type_successfully(db_session):
     assert property_type.category_id == category.id
     assert property_type.slug == "apartment"
     assert len(property_type.translations) == 3
+    assert property_type.is_active is True
+
+
+def test_update_property_type_replaces_translations(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+                TranslationCreate(locale="om", label="Mana jireenyaa"),
+            ],
+        ),
+    )
+
+    original_id = property_type.id
+
+    updated_type = update_property_type(
+        db_session,
+        category.id,
+        property_type.id,
+        PropertyTypeUpdate(
+            translations=[
+                TranslationCreate(locale="en", label="Flat"),
+                TranslationCreate(locale="am", label="አፓርታማ"),
+            ],
+        ),
+    )
+
+    assert updated_type.id == original_id
+    assert updated_type.slug == "apartment"
+    assert updated_type.category_id == category.id
+
+    translations = {
+        translation.locale: translation.label
+        for translation in updated_type.translations
+    }
+
+    assert translations == {
+        "en": "Flat",
+        "am": "አፓርታማ",
+    }
+
+
+def test_update_inactive_property_type(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+
+    property_type.is_active = False
+    db_session.commit()
+
+    updated_type = update_property_type(
+        db_session,
+        category.id,
+        property_type.id,
+        PropertyTypeUpdate(
+            translations=[
+                TranslationCreate(locale="en", label="Flat"),
+            ],
+        ),
+    )
+
+    assert updated_type.is_active is False
+    assert updated_type.translations[0].label == "Flat"
+
+
+def test_update_nonexistent_property_type(db_session):
+    with pytest.raises(PropertyTypeNotFoundError):
+        update_property_type(
+            db_session,
+            uuid.uuid4(),
+            uuid.uuid4(),
+            PropertyTypeUpdate(
+                translations=[
+                    TranslationCreate(locale="en", label="Apartment"),
+                ],
+            ),
+        )
 
 
 def test_reject_duplicate_property_type_slug(db_session):
@@ -455,3 +704,167 @@ def test_get_active_property_types_rejects_inactive_category(db_session):
 def test_get_active_property_types_rejects_nonexistent_category(db_session):
     with pytest.raises(CategoryNotFoundError):
         get_active_property_types(db_session, uuid.uuid4())
+
+
+def test_update_property_type_through_wrong_category(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    another_category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="commercial",
+            translations=[
+                TranslationCreate(locale="en", label="Commercial"),
+            ],
+        ),
+    )
+
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+
+    with pytest.raises(PropertyTypeNotFoundError):
+        update_property_type(
+            db_session,
+            another_category.id,
+            property_type.id,
+            PropertyTypeUpdate(
+                translations=[
+                    TranslationCreate(locale="en", label="Flat"),
+                ],
+            ),
+        )
+
+
+def test_deactivate_property_type(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+
+    updated_type = set_property_type_status(
+        db_session,
+        category.id,
+        property_type.id,
+        PropertyTypeStatusUpdate(is_active=False),
+    )
+
+    assert updated_type.id == property_type.id
+    assert updated_type.is_active is False
+
+
+def test_reactivate_property_type(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+
+    property_type.is_active = False
+    db_session.commit()
+
+    updated_type = set_property_type_status(
+        db_session,
+        category.id,
+        property_type.id,
+        PropertyTypeStatusUpdate(is_active=True),
+    )
+
+    assert updated_type.is_active is True
+
+
+def test_set_status_for_nonexistent_property_type(db_session):
+    with pytest.raises(PropertyTypeNotFoundError):
+        set_property_type_status(
+            db_session,
+            uuid.uuid4(),
+            uuid.uuid4(),
+            PropertyTypeStatusUpdate(is_active=False),
+        )
+
+
+def test_set_status_through_wrong_category(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+
+    another_category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="commercial",
+            translations=[
+                TranslationCreate(locale="en", label="Commercial"),
+            ],
+        ),
+    )
+
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+
+    with pytest.raises(PropertyTypeNotFoundError):
+        set_property_type_status(
+            db_session,
+            another_category.id,
+            property_type.id,
+            PropertyTypeStatusUpdate(is_active=False),
+        )

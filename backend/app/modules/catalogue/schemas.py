@@ -36,6 +36,7 @@ class PropertyCategoryResponse(BaseModel):
 
     id: UUID
     slug: str
+    is_active: bool
     translations: list[TranslationResponse]
 
 
@@ -45,6 +46,7 @@ class PropertyTypeResponse(BaseModel):
     id: UUID
     category_id: UUID
     slug: str
+    is_active: bool
     translations: list[TranslationResponse]
 
 
@@ -87,6 +89,26 @@ class PropertyCategoryCreate(BaseModel):
         return validate_unique_locales(value)
 
 
+class PropertyCategoryUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    translations: list[TranslationCreate] = Field(min_length=1)
+
+    @field_validator("translations")
+    @classmethod
+    def check_unique_locales(
+        cls,
+        value: list[TranslationCreate],
+    ) -> list[TranslationCreate]:
+        return validate_unique_locales(value)
+
+
+class PropertyCategoryStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: bool
+
+
 class PropertyTypeCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -113,3 +135,23 @@ class PropertyTypeCreate(BaseModel):
         value: list[TranslationCreate],
     ) -> list[TranslationCreate]:
         return validate_unique_locales(value)
+
+
+class PropertyTypeUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    translations: list[TranslationCreate] = Field(min_length=1)
+
+    @field_validator("translations")
+    @classmethod
+    def check_unique_locales(
+        cls,
+        value: list[TranslationCreate],
+    ) -> list[TranslationCreate]:
+        return validate_unique_locales(value)
+
+
+class PropertyTypeStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: bool
