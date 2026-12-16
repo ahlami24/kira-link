@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -41,3 +42,19 @@ class ListingCreate(BaseModel):
         value = value.strip()
 
         return value or None
+
+
+class ListingResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    property_type_id: UUID
+    area_id: UUID
+    monthly_rent: Decimal
+    size_sqm: Decimal | None
+    seating_capacity: int | None
+    description: str
+    location_detail: str | None
+    status: str
+    created_at: datetime
+    updated_at: datetime
