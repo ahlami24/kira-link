@@ -28,3 +28,22 @@ def test_rejects_unsupported_jwt_algorithm():
             JWT_SECRET_KEY=SecretStr("x" * 32),
             JWT_ALGORITHM="HS512",
         )
+
+
+def test_recently_rented_display_days_defaults_to_30():
+    settings = Settings(
+        DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+        JWT_SECRET_KEY=SecretStr("x" * 32),
+    )
+
+    assert settings.RECENTLY_RENTED_DISPLAY_DAYS == 30
+
+
+@pytest.mark.parametrize("days", [0, -1, -30])
+def test_rejects_invalid_recently_rented_display_days(days):
+    with pytest.raises(ValidationError):
+        Settings(
+            DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+            JWT_SECRET_KEY=SecretStr("x" * 32),
+            RECENTLY_RENTED_DISPLAY_DAYS=days,
+        )
