@@ -1,0 +1,162 @@
+import uuid
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.database import Base
+
+
+class Listing(Base):
+    __tablename__ = "listings"
+
+    __table_args__ = (
+        CheckConstraint(
+            "monthly_rent > 0",
+            name="ck_listings_monthly_rent_positive",
+        ),
+        CheckConstraint(
+            "size_sqm IS NULL OR size_sqm > 0",
+            name="ck_listings_size_sqm_positive",
+        ),
+        CheckConstraint(
+            "seating_capacity IS NULL OR seating_capacity > 0",
+            name="ck_listings_seating_capacity_positive",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'active', 'rejected', 'rented', 'archived')",
+            name="ck_listings_valid_status",
+        ),
+        Index("ix_listings_status", "status"),
+        Index("ix_listings_area_id", "area_id"),
+        Index("ix_listings_property_type_id", "property_type_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    property_type_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("property_types.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    area_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("areas.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    monthly_rent: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+    )
+
+    size_sqm: Mapped[Decimal | None] = mapped_column(
+        Numeric(10, 2),
+        nullable=True,
+    )
+
+    seating_capacity: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    description: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+
+    location_detail: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="pending",
+        server_default=text("'pending'"),
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class ListingPhoto(Base):
+    __tablename__ = "listing_photos"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "listing_id",
+            "position",
+            name="uq_listing_photos_listing_position",
+        ),
+        CheckConstraint(
+            "position >= 0",
+            name="ck_listing_photos_position_nonnegative",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    listing_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("listings.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    storage_key: Mapped[str] = mapped_column(
+        String(500),
+        nullable=False,
+    )
+
+    position: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )

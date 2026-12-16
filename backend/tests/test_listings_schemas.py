@@ -1,0 +1,98 @@
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from pydantic import ValidationError
+
+from app.modules.listings.schemas import ListingCreate
+
+
+def valid_listing_data():
+    return {
+        "property_type_id": uuid4(),
+        "area_id": uuid4(),
+        "monthly_rent": Decimal("15000.00"),
+        "description": "Spacious apartment near the main road.",
+    }
+
+
+def test_listing_create_accepts_valid_data():
+    data = valid_listing_data()
+
+    listing = ListingCreate(**data)
+
+    assert listing.property_type_id == data["property_type_id"]
+    assert listing.area_id == data["area_id"]
+    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.description == data["description"]
+
+
+@pytest.mark.parametrize("rent", ["0", "-100", "0.00"])
+def test_listing_create_rejects_non_positive_rent(rent):
+    data = valid_listing_data()
+    data["monthly_rent"] = rent
+
+    with pytest.raises(ValidationError):
+        ListingCreate(**data)
+
+
+@pytest.mark.parametrize("description", ["", "   ", "\t", "\n"])
+def test_listing_create_rejects_empty_description(description):
+    data = valid_listing_data()
+    data["description"] = description
+
+    with pytest.raises(ValidationError):
+        ListingCreate(**data)
+
+
+def test_listing_create_accepts_optional_fields_as_missing():
+    listing = ListingCreate(**valid_listing_data())
+
+    assert listing.size_sqm is None
+    assert listing.seating_capacity is None
+    assert listing.location_detail is None
+
+
+def test_listing_create_normalizes_empty_location_detail():
+    data = valid_listing_data()
+    data["location_detail"] = "   "
+
+    listing = ListingCreate(**data)
+
+    assert listing.location_detail is None
+
+
+@pytest.mark.parametrize("field", ["owner_id", "status", "id"])
+def test_listing_create_rejects_protected_fields(field):
+    data = valid_listing_data()
+    data[field] = str(uuid4()) if field != "status" else "active"
+
+    with pytest.raises(ValidationError):
+        ListingCreate(**data)
+
+
+@pytest.mark.parametrize("size", ["0", "-10"])
+def test_listing_create_rejects_non_positive_size(size):
+    data = valid_listing_data()
+    data["size_sqm"] = size
+
+    with pytest.raises(ValidationError):
+        ListingCreate(**data)
+
+
+@pytest.mark.parametrize("capacity", [0, -5])
+def test_listing_create_rejects_non_positive_seating_capacity(capacity):
+    data = valid_listing_data()
+    data["seating_capacity"] = capacity
+
+    with pytest.raises(ValidationError):
+        ListingCreate(**data)
+
+
+def test_listing_create_normalizes_description():
+    data = valid_listing_data()
+    data["description"] = "  Spacious apartment.  "
+
+    listing = ListingCreate(**data)
+
+    assert listing.description == "Spacious apartment."

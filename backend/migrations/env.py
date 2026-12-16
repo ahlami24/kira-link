@@ -4,6 +4,8 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 
 import app.modules.catalogue.models  # noqa: F401
+import app.modules.listings.models  # noqa: F401
+import app.modules.locations.models  # noqa: F401
 from app.core.config import settings
 from app.core.database import Base
 from app.modules.users.models import User  # noqa: F401

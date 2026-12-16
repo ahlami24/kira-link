@@ -1,6 +1,6 @@
 # KiraLink — Software Requirements Specification (SRS)
 
-**Document version:** 1.0  
+**Document version:** 1.1  
 **Status:** Agreed development baseline  
 **Project:** KiraLink rental marketplace  
 **Initial market:** Shashamane, Ethiopia  
@@ -14,12 +14,12 @@
 | Item | Description |
 |---|---|
 | Document owner | KiraLink project |
-| Version | 1.0 |
-| Status | Approved baseline for implementation |
+| Version | 1.1 |
+| Status | Approved baseline with location requirement refinement |
 | Change policy | Changes after this baseline must be recorded and versioned |
 | Intended audience | Product owner, developers, testers, administrators, and future maintainers |
 
-This document records the agreed product requirements and business rules for KiraLink. Initial prices, durations, package limits, and other commercial settings are defaults only. Administrators can change them through the application without code changes, subject to the configuration rules in this specification.
+Version 1.1 preserves the Version 1.0 baseline and records an approved refinement to the location requirements. This document records the agreed product requirements and business rules for KiraLink. Initial prices, durations, package limits, and other commercial settings are defaults only. Administrators can change them through the application without code changes, subject to the configuration rules in this specification.
 
 ## 1. Introduction
 
@@ -161,7 +161,7 @@ Each property is a separate listing with its own fee, photos, lifecycle, availab
 An administrator can:
 
 - Manage users and administrator accounts.
-- Manage towns, neighborhoods, categories, property types, translations, and dynamic listing fields.
+- Manage towns, neighborhoods, areas, categories, property types, translations, and dynamic listing fields.
 - Configure listing fees, contact packages, promotion packages, validity periods, limits, and other business settings.
 - Review and approve or reject new listings.
 - Review flagged listing revisions.
@@ -222,7 +222,7 @@ Requirements are grouped by capability. Unless otherwise stated, the backend is 
 
 **FR-012 — Admin-managed types.** Administrators shall be able to add, edit, activate, deactivate, and reorder property types without changing application code.
 
-**FR-013 — Locations.** The system shall support admin-managed towns and neighborhoods. Shashamane shall be the initial configured market.
+**FR-013 — Hierarchical locations.** The system shall support admin-managed locations in a three-level hierarchy: town → neighborhood → area. Shashamane shall be the initial configured market. Each neighborhood shall have at least one active area before that neighborhood can be used for new property listings. Administrators may create a neighborhood before adding its areas, but it shall not be selectable for a listing until it has at least one active area. Areas shall belong to exactly one neighborhood, and neighborhoods shall belong to exactly one town.
 
 **FR-014 — Localized labels.** System-managed category, property-type, location, field-label, validation, and interface text shall support Afaan Oromoo, Amharic, and English.
 
@@ -242,8 +242,8 @@ Requirements are grouped by capability. Unless otherwise stated, the backend is 
 - Description
 - Rental price
 - Rental period/unit
-- Town and neighborhood
-- Nearby landmark
+- Town, neighborhood, and area (all required)
+- Optional customer-entered landmark or additional location detail
 - Approximate location information where supported
 - Advertiser contact details
 - Photos
@@ -301,13 +301,13 @@ Requirements are grouped by capability. Unless otherwise stated, the backend is 
 
 **FR-044 — Anonymous browsing.** Visitors shall be able to browse public listings without registering.
 
-**FR-045 — Search filters.** The system shall support filtering by property type, neighborhood, minimum rent, maximum rent, and availability.
+**FR-045 — Search filters.** The system shall support filtering by property type, town, neighborhood, area, minimum rent, maximum rent, and availability.
 
 **FR-046 — Rental period display.** Search results and listing details shall clearly display the rental price and its unit, such as per hour, day, week, month, or year.
 
-**FR-047 — Listing details.** Public listing details shall include available public fields, photos, price, description, neighborhood, nearby landmark, and approximate location information.
+**FR-047 — Listing details.** Public listing details shall include available public fields, photos, price, description, town, neighborhood, area, optional customer-entered landmark/additional location detail, and approximate location information.
 
-**FR-048 — Location privacy.** The system shall not publicly reveal the exact house or property location. It may show an approximate map location and nearby landmark. More precise contact/location coordination may occur after contact access is granted.
+**FR-048 — Location privacy.** The system shall not publicly reveal the exact house or property location. It may show the selected town, neighborhood, area, customer-entered landmark/additional location detail, and an approximate map location where supported. The optional free-text detail must not be treated as permission to publish an exact house address or precise coordinates. More precise contact/location coordination may occur after contact access is granted.
 
 **FR-049 — Availability filtering.** Available search results shall exclude rented, unavailable, expired, held, rejected, and unpublished listings.
 
@@ -496,6 +496,8 @@ Requirements are grouped by capability. Unless otherwise stated, the backend is 
 **BR-027 — Local time.** Store timestamps in UTC. Display dates and times using the Africa/Addis_Ababa time zone. The interface may later support Ethiopian-calendar presentation if separately specified.
 
 **BR-028 — History preservation.** Financial records, payment attempts, listing revisions, rental events, contact unlocks, and audit records must be retained according to the retention policy and must not be casually deleted.
+
+**BR-029 — Required listing location.** Every property listing must reference one town, one neighborhood within that town, and one active area within that neighborhood. A neighborhood without at least one active area cannot be used for new listings. The advertiser may optionally provide a landmark or additional location detail as free text. This text must not expose the exact property address publicly.
 
 ---
 
@@ -712,46 +714,49 @@ The MVP shall not be considered ready for public launch until the following end-
 14. Marking a listing rented removes it from available search and places it in Recently Rented when eligible.
 15. Reactivating a rented property requires a new confirmed listing payment and preserves history.
 16. One listing's status changes do not affect another listing owned by the same user.
+17. A listing cannot be saved/submitted without selecting a town, a neighborhood belonging to that town, and an active area belonging to that neighborhood.
+18. A neighborhood with no active areas is unavailable for new listings, even if the neighborhood record exists.
+19. The advertiser may leave the landmark/additional location detail blank; when provided, it is treated as approximate guidance and must not expose the exact property address publicly.
 
 ### 10.3 Search and privacy
 
-17. A visitor can browse and filter listings without registering.
-18. Search results exclude rented, unavailable, expired, unpublished, and held listings.
-19. Public listing pages show public property information and approximate location without revealing the exact address.
-20. Public APIs and pages never expose advertiser phone numbers.
-21. A user without a valid contact unlock cannot retrieve protected contact information.
+20. A visitor can browse and filter listings without registering.
+21. Search results exclude rented, unavailable, expired, unpublished, and held listings.
+22. Public listing pages show public property information and approximate location without revealing the exact address.
+23. Public APIs and pages never expose advertiser phone numbers.
+24. A user without a valid contact unlock cannot retrieve protected contact information.
 
 ### 10.4 Payments and contact access
 
-22. A user can create an order using an active package/fee plan.
-23. The order preserves the price and terms shown when it was created.
-24. A submitted receipt does not automatically confirm payment.
-25. An administrator can verify or reject a payment and record the verified amount or rejection reason.
-26. Confirming an order fulfills it exactly once.
-27. A confirmed contact package starts its validity period at payment confirmation.
-28. A user can unlock the allowed number of distinct listings within the entitlement period.
-29. Duplicate unlock of the same listing within one entitlement does not consume an extra slot.
-30. Contact access expires at the entitlement expiry time.
-31. A validated unavailable/wrong listing report returns a replacement slot according to policy.
-32. Multiple purchases create independent entitlements.
+25. A user can create an order using an active package/fee plan.
+26. The order preserves the price and terms shown when it was created.
+27. A submitted receipt does not automatically confirm payment.
+28. An administrator can verify or reject a payment and record the verified amount or rejection reason.
+29. Confirming an order fulfills it exactly once.
+30. A confirmed contact package starts its validity period at payment confirmation.
+31. A user can unlock the allowed number of distinct listings within the entitlement period.
+32. Duplicate unlock of the same listing within one entitlement does not consume an extra slot.
+33. Contact access expires at the entitlement expiry time.
+34. A validated unavailable/wrong listing report returns a replacement slot according to policy.
+35. Multiple purchases create independent entitlements.
 
 ### 10.5 Administration and configuration
 
-33. An administrator can change property types and dynamic fields without code changes.
-34. An administrator can change listing fees, package prices, package limits, and durations without code changes.
-35. A configuration change does not alter an existing order or purchased entitlement.
-36. Administrative configuration, payment, moderation, and suspension actions are audited.
-37. An administrator can review reports and investigate suspicious listings.
-38. Admin access requires the configured two-factor authentication.
+36. An administrator can change property types and dynamic fields without code changes.
+37. An administrator can change listing fees, package prices, package limits, and durations without code changes.
+38. A configuration change does not alter an existing order or purchased entitlement.
+39. Administrative configuration, payment, moderation, and suspension actions are audited.
+40. An administrator can review reports and investigate suspicious listings.
+41. Admin access requires the configured two-factor authentication.
 
 ### 10.6 Quality and operations
 
-39. Automated tests cover the critical business rules, authorization, payment fulfillment, expiry, and contact privacy.
-40. Ruff and pytest pass in CI.
-41. Database schema changes are applied through Alembic migrations.
-42. Production traffic uses HTTPS and secrets are not committed.
-43. Database backups are configured and a restore test has been completed.
-44. The responsive interface supports Afaan Oromoo, Amharic, and English system text.
+42. Automated tests cover the critical business rules, authorization, payment fulfillment, expiry, and contact privacy.
+43. Ruff and pytest pass in CI.
+44. Database schema changes are applied through Alembic migrations.
+45. Production traffic uses HTTPS and secrets are not committed.
+46. Database backups are configured and a restore test has been completed.
+47. The responsive interface supports Afaan Oromoo, Amharic, and English system text.
 
 ---
 
@@ -774,7 +779,7 @@ The following are deliberately deferred and require separate prioritization and 
 
 ## 12. Assumptions, constraints, and open operational policies
 
-1. Shashamane is the initial market. Town and neighborhood data shall be configurable so expansion does not require code changes.
+1. Shashamane is the initial market. Town, neighborhood, and area data shall be configurable so expansion does not require code changes.
 2. The initial product is a website, not a native mobile application.
 3. The MVP uses manual payment verification.
 4. Exact payment methods, account instructions, and administrator verification service levels must be configured before real transactions are accepted.
@@ -791,7 +796,7 @@ The following are deliberately deferred and require separate prioritization and 
 
 ## 13. Approval and change control
 
-This SRS Version 1.0 is the agreed baseline for KiraLink implementation. New findings may justify changes, but changes must be documented with:
+This SRS Version 1.1 is the current agreed requirements baseline for KiraLink implementation. Version 1.0 remains the original baseline; Version 1.1 records the approved location-hierarchy refinement. New findings may justify changes, but changes must be documented with:
 
 - Requirement identifier(s) affected.
 - Reason for change.
@@ -799,4 +804,11 @@ This SRS Version 1.0 is the agreed baseline for KiraLink implementation. New fin
 - Whether existing orders, listings, or entitlements are affected.
 - New document version and approval date.
 
-**End of KiraLink SRS Version 1.0**
+### 13.1 Version history
+
+| Version | Date | Change |
+|---|---|---|
+| 1.0 | 11 December 2026 | Initial approved development baseline. |
+| 1.1 | 15 December 2026 | Added the required town → neighborhood → area hierarchy; required at least one active area before a neighborhood can be used for new listings; made landmark/additional location detail optional; expanded search and acceptance criteria; clarified approximate-location privacy. |
+
+**End of KiraLink SRS Version 1.1**
