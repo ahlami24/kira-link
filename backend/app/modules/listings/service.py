@@ -69,7 +69,8 @@ def create_listing(
         seating_capacity=listing_data.seating_capacity,
         description=listing_data.description,
         location_detail=listing_data.location_detail,
-        status="pending",
+        lifecycle_status="pending_review",
+        availability_status="available",
     )
 
     db.add(listing)

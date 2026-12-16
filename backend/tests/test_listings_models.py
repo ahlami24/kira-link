@@ -59,7 +59,8 @@ def test_listing_accepts_valid_record(db_session):
     db_session.commit()
 
     assert listing.id is not None
-    assert listing.status == "pending"
+    assert listing.lifecycle_status == "pending_review"
+    assert listing.availability_status == "available"
 
 
 @pytest.mark.parametrize("rent", [Decimal("0"), Decimal("-100")])
@@ -124,7 +125,7 @@ def test_listing_rejects_non_positive_seating_capacity(db_session, capacity):
     db_session.rollback()
 
 
-def test_listing_rejects_invalid_status(db_session):
+def test_listing_rejects_invalid_lifecycle_status(db_session):
     user, property_type, area = create_listing_dependencies(db_session)
 
     listing = Listing(
@@ -133,7 +134,27 @@ def test_listing_rejects_invalid_status(db_session):
         area_id=area.id,
         monthly_rent=Decimal("15000.00"),
         description="Spacious apartment.",
-        status="published",
+        lifecycle_status="invalid_status",
+    )
+
+    db_session.add(listing)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+def test_listing_rejects_invalid_availability_status(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+        availability_status="invalid_status",
     )
 
     db_session.add(listing)

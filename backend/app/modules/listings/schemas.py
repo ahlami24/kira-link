@@ -55,6 +55,7 @@ class ListingResponse(BaseModel):
     seating_capacity: int | None
     description: str
     location_detail: str | None
-    status: str
+    lifecycle_status: str
+    availability_status: str
     created_at: datetime
     updated_at: datetime

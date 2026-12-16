@@ -38,10 +38,25 @@ class Listing(Base):
             name="ck_listings_seating_capacity_positive",
         ),
         CheckConstraint(
-            "status IN ('pending', 'active', 'rejected', 'rented', 'archived')",
-            name="ck_listings_valid_status",
+            """
+            lifecycle_status IN (
+                'draft',
+                'pending_review',
+                'rejected',
+                'approved_unpaid',
+                'published',
+                'expired',
+                'archived'
+            )
+            """,
+            name="ck_listings_valid_lifecycle_status",
         ),
-        Index("ix_listings_status", "status"),
+        CheckConstraint(
+            "availability_status IN ('available', 'rented', 'unavailable')",
+            name="ck_listings_valid_availability_status",
+        ),
+        Index("ix_listings_lifecycle_status", "lifecycle_status"),
+        Index("ix_listings_availability_status", "availability_status"),
         Index("ix_listings_area_id", "area_id"),
         Index("ix_listings_property_type_id", "property_type_id"),
     )
@@ -95,11 +110,18 @@ class Listing(Base):
         nullable=True,
     )
 
-    status: Mapped[str] = mapped_column(
+    lifecycle_status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
-        default="pending",
-        server_default=text("'pending'"),
+        default="pending_review",
+        server_default=text("'pending_review'"),
+    )
+
+    availability_status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="available",
+        server_default=text("'available'"),
     )
 
     created_at: Mapped[datetime] = mapped_column(

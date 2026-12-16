@@ -135,7 +135,8 @@ def test_create_listing_successfully(client, db_session):
     assert data["location_detail"] == "Near the main road"
     assert data["description"] == "Spacious property."
     assert data["seating_capacity"] is None
-    assert data["status"] == "pending"
+    assert data["lifecycle_status"] == "pending_review"
+    assert data["availability_status"] == "available"
     assert "id" in data
     assert "created_at" in data
     assert "updated_at" in data
@@ -146,7 +147,8 @@ def test_create_listing_successfully(client, db_session):
     listing = db_session.scalar(select(Listing).where(Listing.id == UUID(data["id"])))
     assert listing is not None
     assert listing.owner_id == user.id
-    assert listing.status == "pending"
+    assert listing.lifecycle_status == "pending_review"
+    assert listing.availability_status == "available"
 
 
 def test_create_listing_without_optional_fields(client, db_session):
@@ -285,7 +287,8 @@ def test_non_halls_listing_rejects_seating_capacity(client, db_session):
     "protected_field,protected_value",
     [
         ("owner_id", str(uuid4())),
-        ("status", "active"),
+        ("lifecycle_status", "published"),
+        ("availability_status", "rented"),
     ],
 )
 def test_create_listing_rejects_protected_fields(
