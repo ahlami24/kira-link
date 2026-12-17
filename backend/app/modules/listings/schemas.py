@@ -64,6 +64,15 @@ class ListingResponse(BaseModel):
     updated_at: datetime
 
 
+class ListingPhotoResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    listing_id: UUID
+    position: int
+    created_at: datetime
+
+
 class PublicCatalogueItem(BaseModel):
     id: UUID
     slug: str

@@ -1,13 +1,21 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, get_storage_backend
+from app.modules.listings.photo_validation import (
+    InvalidPhotoError,
+    PhotoTooLargeError,
+    UnsupportedPhotoFormatError,
+    read_validated_photo,
+)
 from app.modules.listings.schemas import (
     ListingCreate,
     ListingLocale,
+    ListingPhotoResponse,
     ListingResponse,
     PublicListingResponse,
 )
@@ -15,13 +23,18 @@ from app.modules.listings.service import (
     InvalidAreaError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
+    ListingPhotoLimitExceededError,
+    ListingPhotoNotFoundError,
+    ListingPhotoStateConflictError,
     MissingTranslationError,
     create_listing,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
+    upload_listing_photo,
 )
 from app.modules.users.models import User
+from app.shared.storage.base import StorageBackend
 
 router = APIRouter(
     prefix="/listings",
@@ -118,5 +131,60 @@ def create_new_listing(
     except InvalidSeatingCapacityError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/{listing_id}/photos",
+    response_model=ListingPhotoResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def upload_photo(
+    listing_id: UUID,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_backend),
+):
+    try:
+        content = read_validated_photo(
+            file.file,
+            settings.MAX_PHOTO_SIZE_BYTES,
+        )
+    except PhotoTooLargeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+    except UnsupportedPhotoFormatError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=str(exc),
+        ) from exc
+    except InvalidPhotoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    finally:
+        file.file.close()
+
+    try:
+        return upload_listing_photo(
+            db,
+            listing_id,
+            current_user.id,
+            content,
+            storage,
+        )
+    except ListingPhotoNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from exc
+    except (ListingPhotoStateConflictError, ListingPhotoLimitExceededError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc

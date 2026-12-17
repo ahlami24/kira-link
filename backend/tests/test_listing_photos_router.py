@@ -1,0 +1,346 @@
+from decimal import Decimal
+from io import BytesIO
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy import select
+
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.dependencies import get_storage_backend
+from app.main import app
+from app.modules.catalogue.models import PropertyCategory, PropertyType
+from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.locations.models import Area, Neighborhood, Town
+from app.modules.users.models import User
+
+
+class FakeStorage:
+    def __init__(self):
+        self.saved = {}
+        self.deleted = []
+
+    def save(self, key, content):
+        self.saved[key] = content
+
+    def delete(self, key):
+        self.deleted.append(key)
+        self.saved.pop(key, None)
+
+
+@pytest.fixture
+def photo_storage():
+    return FakeStorage()
+
+
+@pytest.fixture
+def client(db_session, photo_storage):
+    def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_storage_backend] = lambda: photo_storage
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+    app.dependency_overrides.clear()
+
+
+def register_and_login(
+    client,
+    db_session,
+    phone_number="0912345678",
+    full_name="Photo Owner",
+):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": full_name,
+            "phone_number": phone_number,
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": phone_number,
+            "password": "SecurePass123!",
+        },
+    )
+    assert login.status_code == 200
+
+    user = db_session.scalar(select(User).where(User.full_name == full_name))
+    return user, {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+def create_listing(db_session, owner, lifecycle_status="draft"):
+    category = PropertyCategory(slug="residential", is_active=True)
+    town = Town(slug="test-town", is_active=True)
+    db_session.add_all([category, town])
+    db_session.flush()
+
+    property_type = PropertyType(
+        category_id=category.id,
+        slug="test-property",
+        is_active=True,
+    )
+    neighborhood = Neighborhood(
+        town_id=town.id,
+        slug="test-neighborhood",
+        is_active=True,
+    )
+    db_session.add_all([property_type, neighborhood])
+    db_session.flush()
+
+    area = Area(
+        neighborhood_id=neighborhood.id,
+        slug="test-area",
+        is_active=True,
+    )
+    db_session.add(area)
+    db_session.flush()
+
+    listing = Listing(
+        owner_id=owner.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("1000.00"),
+        description="Photo upload test listing.",
+        lifecycle_status=lifecycle_status,
+        availability_status="available",
+    )
+    db_session.add(listing)
+    db_session.commit()
+    return listing
+
+
+def make_image(image_format):
+    image = Image.new("RGB", (2, 2), color=(200, 100, 50))
+    contents = BytesIO()
+    image.save(contents, format=image_format)
+    return contents.getvalue()
+
+
+def upload_photo(client, listing_id, headers, content, filename="upload.jpg"):
+    return client.post(
+        f"/listings/{listing_id}/photos",
+        headers=headers,
+        files={"file": (filename, content, "image/jpeg")},
+    )
+
+
+def test_upload_returns_metadata_and_persists_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = upload_photo(
+        client,
+        listing.id,
+        headers,
+        make_image("JPEG"),
+        filename="client-name-not-used.jpg",
+    )
+
+    assert response.status_code == 201
+    response_data = response.json()
+    assert response_data["listing_id"] == str(listing.id)
+    assert response_data["position"] == 0
+    assert "id" in response_data
+    assert "created_at" in response_data
+    assert "storage_key" not in response_data
+
+    photo = db_session.get(ListingPhoto, UUID(response_data["id"]))
+    assert photo is not None
+    assert photo.storage_key in photo_storage.saved
+    assert "client-name-not-used.jpg" not in photo.storage_key
+
+
+def test_upload_requires_authentication(client, db_session, photo_storage):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = upload_photo(client, listing.id, None, make_image("JPEG"))
+
+    assert response.status_code == 401
+    assert photo_storage.saved == {}
+
+
+def test_upload_unknown_listing_returns_404(client, db_session, photo_storage):
+    _, headers = register_and_login(client, db_session)
+
+    response = upload_photo(client, uuid4(), headers, make_image("JPEG"))
+
+    assert response.status_code == 404
+    assert photo_storage.saved == {}
+
+
+def test_upload_to_another_users_listing_returns_404(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    administrator, admin_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+        full_name="Other Admin",
+    )
+    administrator.is_admin = True
+    db_session.commit()
+
+    response = upload_photo(client, listing.id, admin_headers, make_image("JPEG"))
+
+    assert response.status_code == 404
+    assert photo_storage.saved == {}
+
+
+@pytest.mark.parametrize("lifecycle_status", ["draft", "pending_review", "rejected"])
+def test_upload_is_allowed_for_editable_lifecycle_statuses(
+    client,
+    db_session,
+    lifecycle_status,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status)
+
+    response = upload_photo(client, listing.id, headers, make_image("JPEG"))
+
+    assert response.status_code == 201
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["approved_unpaid", "published", "expired", "archived"],
+)
+def test_upload_is_rejected_for_non_editable_lifecycle_statuses(
+    client,
+    db_session,
+    photo_storage,
+    lifecycle_status,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status)
+
+    response = upload_photo(client, listing.id, headers, make_image("JPEG"))
+
+    assert response.status_code == 409
+    assert photo_storage.saved == {}
+
+
+@pytest.mark.parametrize("image_format", ["JPEG", "PNG", "WEBP"])
+def test_upload_accepts_supported_image_formats(
+    client,
+    db_session,
+    image_format,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = upload_photo(
+        client,
+        listing.id,
+        headers,
+        make_image(image_format),
+        filename="untrusted-extension.txt",
+    )
+
+    assert response.status_code == 201
+
+
+def test_upload_rejects_invalid_image_content(client, db_session):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = upload_photo(client, listing.id, headers, b"not an image")
+
+    assert response.status_code == 422
+
+
+def test_upload_rejects_truncated_image(client, db_session):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    truncated_image = make_image("JPEG")[:20]
+
+    response = upload_photo(client, listing.id, headers, truncated_image)
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("image_format", ["GIF", "TIFF", "BMP"])
+def test_upload_rejects_unsupported_image_formats(
+    client,
+    db_session,
+    image_format,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = upload_photo(
+        client,
+        listing.id,
+        headers,
+        make_image(image_format),
+        filename=f"photo.{image_format.lower()}",
+    )
+
+    assert response.status_code == 415
+
+
+def test_spoofed_mime_type_does_not_allow_invalid_image(client, db_session):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = upload_photo(
+        client,
+        listing.id,
+        headers,
+        b"<svg></svg>",
+        filename="photo.jpg",
+    )
+
+    assert response.status_code == 422
+
+
+def test_upload_rejects_oversized_image(
+    client,
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "MAX_PHOTO_SIZE_BYTES", 64)
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = upload_photo(client, listing.id, headers, b"x" * 65)
+
+    assert response.status_code == 413
+
+
+def test_upload_enforces_photo_limit_and_sequential_positions(
+    client,
+    db_session,
+    monkeypatch,
+    photo_storage,
+):
+    monkeypatch.setattr(settings, "MAX_PHOTOS_PER_LISTING", 2)
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    image = make_image("PNG")
+
+    responses = [upload_photo(client, listing.id, headers, image) for _ in range(2)]
+    rejected_response = upload_photo(client, listing.id, headers, image)
+
+    assert [response.status_code for response in responses] == [201, 201]
+    assert [response.json()["position"] for response in responses] == [0, 1]
+    assert rejected_response.status_code == 409
+    assert len(photo_storage.saved) == 2

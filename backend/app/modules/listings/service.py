@@ -1,12 +1,13 @@
+import logging
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
 from app.modules.catalogue.models import PropertyCategory, PropertyType
-from app.modules.listings.models import Listing
+from app.modules.listings.models import Listing, ListingPhoto
 from app.modules.listings.schemas import (
     ListingCreate,
     ListingLocale,
@@ -14,6 +15,9 @@ from app.modules.listings.schemas import (
 )
 from app.modules.locations.models import Area, Neighborhood, Town
 from app.modules.users.models import User
+from app.shared.storage.base import StorageBackend
+
+logger = logging.getLogger(__name__)
 
 
 class InvalidPropertyTypeError(Exception):
@@ -30,6 +34,92 @@ class InvalidSeatingCapacityError(Exception):
 
 class MissingTranslationError(Exception):
     pass
+
+
+class ListingPhotoNotFoundError(Exception):
+    pass
+
+
+class ListingPhotoStateConflictError(Exception):
+    pass
+
+
+class ListingPhotoLimitExceededError(Exception):
+    pass
+
+
+def upload_listing_photo(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+    content: bytes,
+    storage: StorageBackend,
+) -> ListingPhoto:
+    storage_key: str | None = None
+    storage_save_attempted = False
+
+    try:
+        listing = db.scalar(
+            select(Listing)
+            .where(
+                Listing.id == listing_id,
+                Listing.owner_id == owner_id,
+            )
+            .with_for_update()
+        )
+
+        if listing is None:
+            raise ListingPhotoNotFoundError
+
+        if listing.lifecycle_status not in {"draft", "pending_review", "rejected"}:
+            raise ListingPhotoStateConflictError(
+                "Photos cannot be uploaded for this listing status."
+            )
+
+        photo_count = db.scalar(
+            select(func.count())
+            .select_from(ListingPhoto)
+            .where(ListingPhoto.listing_id == listing.id)
+        )
+        photo_count = photo_count or 0
+
+        if photo_count >= settings.MAX_PHOTOS_PER_LISTING:
+            raise ListingPhotoLimitExceededError(
+                "Maximum number of photos for this listing has been reached."
+            )
+
+        storage_key = f"listings/{listing.id}/{uuid4()}"
+        storage_save_attempted = True
+        storage.save(storage_key, content)
+
+        photo = ListingPhoto(
+            listing_id=listing.id,
+            storage_key=storage_key,
+            position=photo_count,
+        )
+        db.add(photo)
+        db.flush()
+        db.refresh(photo)
+        db.commit()
+
+        return photo
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Failed to roll back photo upload transaction.")
+
+        if storage_save_attempted and storage_key is not None:
+            try:
+                storage.delete(storage_key)
+            except Exception:
+                logger.exception(
+                    "Failed to clean up uploaded photo %s after storage or "
+                    "database failure.",
+                    storage_key,
+                )
+
+        raise
 
 
 def resolve_translation(
