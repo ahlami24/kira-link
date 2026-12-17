@@ -32,6 +32,17 @@ class AzureBlobStorage:
         blob_client = self._container_client.get_blob_client(key)
         blob_client.upload_blob(content, overwrite=True)
 
+    def read(self, key: str) -> bytes:
+        self._validate_key(key)
+        blob_client = self._container_client.get_blob_client(key)
+
+        try:
+            return blob_client.download_blob().readall()
+        except ResourceNotFoundError as exc:
+            if getattr(exc, "error_code", None) != "BlobNotFound":
+                raise
+            raise FileNotFoundError(key) from exc
+
     def delete(self, key: str) -> None:
         self._validate_key(key)
         blob_client = self._container_client.get_blob_client(key)

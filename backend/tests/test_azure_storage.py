@@ -56,6 +56,54 @@ def test_preserves_nested_storage_key(azure_storage):
     blob_client.upload_blob.assert_called_once_with(b"photo", overwrite=True)
 
 
+def test_reads_blob_bytes(azure_storage):
+    storage, _, _, container_client, blob_client = azure_storage
+    content = b"exact downloaded image bytes\x00\xff"
+    blob_client.download_blob.return_value.readall.return_value = content
+
+    result = storage.read("listing-123/photo-1.jpg")
+
+    assert result == content
+    container_client.get_blob_client.assert_called_once_with("listing-123/photo-1.jpg")
+    blob_client.download_blob.assert_called_once_with()
+    blob_client.download_blob.return_value.readall.assert_called_once_with()
+
+
+def test_reading_missing_blob_raises_file_not_found(azure_storage):
+    storage, _, _, _, blob_client = azure_storage
+    error = ResourceNotFoundError(message="Blob not found")
+    error.error_code = "BlobNotFound"
+    blob_client.download_blob.side_effect = error
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        storage.read("missing.jpg")
+
+    assert exc_info.value.args == ("missing.jpg",)
+
+
+def test_reading_missing_container_error_is_propagated(azure_storage):
+    storage, _, _, _, blob_client = azure_storage
+    error = ResourceNotFoundError(message="Container not found")
+    error.error_code = "ContainerNotFound"
+    blob_client.download_blob.side_effect = error
+
+    with pytest.raises(ResourceNotFoundError) as exc_info:
+        storage.read("photo.jpg")
+
+    assert exc_info.value is error
+
+
+def test_reading_other_azure_error_is_propagated(azure_storage):
+    storage, _, _, _, blob_client = azure_storage
+    error = ServiceRequestError("Request failed")
+    blob_client.download_blob.side_effect = error
+
+    with pytest.raises(ServiceRequestError) as exc_info:
+        storage.read("photo.jpg")
+
+    assert exc_info.value is error
+
+
 def test_deletes_blob(azure_storage):
     storage, _, _, container_client, blob_client = azure_storage
 
@@ -115,18 +163,25 @@ def test_other_azure_errors_are_propagated(azure_storage):
     [
         ("", "save"),
         ("", "delete"),
+        ("", "read"),
         ("/tmp/photo.jpg", "save"),
         ("/tmp/photo.jpg", "delete"),
+        ("/tmp/photo.jpg", "read"),
         (r"C:\photo.jpg", "save"),
         (r"C:\photo.jpg", "delete"),
+        (r"C:\photo.jpg", "read"),
         (r"\photo.jpg", "save"),
         (r"\photo.jpg", "delete"),
+        (r"\photo.jpg", "read"),
         ("../photo.jpg", "save"),
         ("../photo.jpg", "delete"),
+        ("../photo.jpg", "read"),
         ("nested/../photo.jpg", "save"),
         ("nested/../photo.jpg", "delete"),
+        ("nested/../photo.jpg", "read"),
         (r"nested\..\photo.jpg", "save"),
         (r"nested\..\photo.jpg", "delete"),
+        (r"nested\..\photo.jpg", "read"),
     ],
 )
 def test_rejects_invalid_keys(azure_storage, key, operation):
@@ -135,6 +190,8 @@ def test_rejects_invalid_keys(azure_storage, key, operation):
     with pytest.raises(ValueError, match="Invalid storage key"):
         if operation == "save":
             storage.save(key, b"unsafe")
+        elif operation == "read":
+            storage.read(key)
         else:
             storage.delete(key)
 

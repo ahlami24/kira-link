@@ -8,6 +8,10 @@ class StorageBackend(Protocol):
         """Save file content using the supplied storage key."""
         ...
 
+    def read(self, key: str) -> bytes:
+        """Read file content using the supplied storage key."""
+        ...
+
     def delete(self, key: str) -> None:
         """Delete a file using its storage key."""
         ...

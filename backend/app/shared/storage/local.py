@@ -35,6 +35,10 @@ class LocalStorage:
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_bytes(content)
 
+    def read(self, key: str) -> bytes:
+        file_path = self._get_file_path(key)
+        return file_path.read_bytes()
+
     def delete(self, key: str) -> None:
         file_path = self._get_file_path(key)
 
