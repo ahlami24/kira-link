@@ -21,12 +21,9 @@ def get_storage_backend() -> StorageBackend:
     return create_storage_backend(settings)
 
 
-def get_current_user(
-    credentials: Annotated[
-        HTTPAuthorizationCredentials | None,
-        Depends(bearer_scheme),
-    ],
-    db: Annotated[Session, Depends(get_db)],
+def _get_user_from_credentials(
+    credentials: HTTPAuthorizationCredentials | None,
+    db: Session,
 ) -> User:
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -54,6 +51,29 @@ def get_current_user(
         raise unauthorized
 
     return user
+
+
+def get_current_user(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(bearer_scheme),
+    ],
+    db: Annotated[Session, Depends(get_db)],
+) -> User:
+    return _get_user_from_credentials(credentials, db)
+
+
+def get_optional_current_user(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(bearer_scheme),
+    ],
+    db: Annotated[Session, Depends(get_db)],
+) -> User | None:
+    if credentials is None:
+        return None
+
+    return _get_user_from_credentials(credentials, db)
 
 
 def get_current_admin(
