@@ -7,11 +7,18 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import decode_access_token
 from app.modules.users.models import User
+from app.shared.storage.base import StorageBackend
+from app.shared.storage.factory import create_storage_backend
 
 bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_storage_backend() -> StorageBackend:
+    return create_storage_backend(settings)
 
 
 def get_current_user(

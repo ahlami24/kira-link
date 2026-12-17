@@ -1,7 +1,7 @@
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -41,6 +41,18 @@ class Settings(BaseSettings):
         if len(value.get_secret_value()) < 32:
             raise ValueError("JWT_SECRET_KEY must be at least 32 characters long.")
         return value
+
+    @model_validator(mode="after")
+    def validate_azure_storage_connection_string(self) -> Self:
+        connection_string = self.AZURE_STORAGE_CONNECTION_STRING
+        if self.STORAGE_PROVIDER == "azure" and (
+            connection_string is None or not connection_string.get_secret_value()
+        ):
+            raise ValueError(
+                "AZURE_STORAGE_CONNECTION_STRING is required when "
+                "STORAGE_PROVIDER is 'azure'."
+            )
+        return self
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
