@@ -19,6 +19,7 @@ dependencies = [
     "python-multipart",
     "phonenumbers",
     "email-validator",
+    "azure-storage-blob>=12.31.1",
 ]
 
 [project.optional-dependencies]
