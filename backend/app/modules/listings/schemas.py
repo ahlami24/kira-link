@@ -1,8 +1,11 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+ListingLocale = Literal["om", "en", "am"]
 
 
 class ListingCreate(BaseModel):
@@ -59,3 +62,38 @@ class ListingResponse(BaseModel):
     availability_status: str
     created_at: datetime
     updated_at: datetime
+
+
+class PublicCatalogueItem(BaseModel):
+    id: UUID
+    slug: str
+    label: str
+
+
+class PublicLocationItem(BaseModel):
+    id: UUID
+    slug: str
+    label: str
+
+
+class PublicListingLocation(BaseModel):
+    town: PublicLocationItem
+    neighborhood: PublicLocationItem
+    area: PublicLocationItem
+
+
+class PublicListingResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    monthly_rent: Decimal
+    size_sqm: Decimal | None
+    seating_capacity: int | None
+    description: str
+    location_detail: str | None
+
+    category: PublicCatalogueItem
+    property_type: PublicCatalogueItem
+    location: PublicListingLocation
+
+    created_at: datetime

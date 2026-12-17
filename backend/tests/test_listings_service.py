@@ -1,17 +1,37 @@
 import uuid
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
-from app.modules.catalogue.models import PropertyCategory, PropertyType
+from app.modules.catalogue.models import (
+    CategoryTranslation,
+    PropertyCategory,
+    PropertyType,
+    PropertyTypeTranslation,
+)
+from app.modules.listings.models import Listing
 from app.modules.listings.schemas import ListingCreate
 from app.modules.listings.service import (
     InvalidAreaError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
+    MissingTranslationError,
     create_listing,
+    get_public_listing,
+    get_public_listings,
+    get_recently_rented_listings,
+    resolve_translation,
 )
-from app.modules.locations.models import Area, Neighborhood, Town
+from app.modules.locations.models import (
+    Area,
+    AreaTranslation,
+    Neighborhood,
+    NeighborhoodTranslation,
+    Town,
+    TownTranslation,
+)
 from app.modules.users.models import User
 
 
@@ -259,3 +279,368 @@ def test_create_listing_rejects_nonexistent_area(db_session):
 
     with pytest.raises(InvalidAreaError):
         create_listing(db_session, user.id, data)
+
+
+def test_resolve_translation_uses_requested_locale():
+    translations = [
+        SimpleNamespace(locale="om", label="Mana jireenyaa"),
+        SimpleNamespace(locale="en", label="Residential"),
+        SimpleNamespace(locale="am", label="መኖሪያ"),
+    ]
+
+    result = resolve_translation(translations, "en")
+
+    assert result == "Residential"
+
+
+def test_resolve_translation_falls_back_to_oromo():
+    translations = [
+        SimpleNamespace(locale="om", label="Mana jireenyaa"),
+        SimpleNamespace(locale="am", label="መኖሪያ"),
+    ]
+
+    result = resolve_translation(translations, "en")
+
+    assert result == "Mana jireenyaa"
+
+
+def test_resolve_translation_falls_back_to_english():
+    translations = [
+        SimpleNamespace(locale="en", label="Residential"),
+        SimpleNamespace(locale="am", label="መኖሪያ"),
+    ]
+
+    result = resolve_translation(translations, "om")
+
+    assert result == "Residential"
+
+
+def test_resolve_translation_uses_amharic_when_it_is_the_only_option():
+    translations = [
+        SimpleNamespace(locale="am", label="መኖሪያ"),
+    ]
+
+    result = resolve_translation(translations, "om")
+
+    assert result == "መኖሪያ"
+
+
+def test_resolve_translation_raises_error_when_no_translation_exists():
+    with pytest.raises(MissingTranslationError):
+        resolve_translation([], "om")
+
+
+def create_public_listing_dependencies(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+
+    category = property_type.category
+    neighborhood = area.neighborhood
+    town = neighborhood.town
+
+    db_session.add_all(
+        [
+            CategoryTranslation(
+                category_id=category.id,
+                locale="om",
+                label="Mana jireenyaa",
+            ),
+            PropertyTypeTranslation(
+                property_type_id=property_type.id,
+                locale="om",
+                label="Mana",
+            ),
+            TownTranslation(
+                town_id=town.id,
+                locale="om",
+                label="Shashamannee",
+            ),
+            NeighborhoodTranslation(
+                neighborhood_id=neighborhood.id,
+                locale="om",
+                label="Abosto",
+            ),
+            AreaTranslation(
+                area_id=area.id,
+                locale="om",
+                label="Naannoo 01",
+            ),
+        ]
+    )
+
+    db_session.flush()
+
+    return user, property_type, area
+
+
+def create_public_listing(
+    db_session,
+    user,
+    property_type,
+    area,
+    **overrides,
+):
+    listing_data = {
+        "owner_id": user.id,
+        "property_type_id": property_type.id,
+        "area_id": area.id,
+        "monthly_rent": Decimal("15000.00"),
+        "description": "Spacious property.",
+        "lifecycle_status": "published",
+        "availability_status": "available",
+    }
+
+    listing_data.update(overrides)
+
+    listing = Listing(**listing_data)
+
+    db_session.add(listing)
+    db_session.flush()
+
+    return listing
+
+
+def test_get_public_listings_returns_available_listings(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+    )
+
+    results = get_public_listings(db_session, "om")
+
+    assert len(results) == 1
+
+    result = results[0]
+
+    assert result.id == listing.id
+    assert result.category.label == "Mana jireenyaa"
+    assert result.property_type.label == "Mana"
+    assert result.location.town.label == "Shashamannee"
+    assert result.location.neighborhood.label == "Abosto"
+    assert result.location.area.label == "Naannoo 01"
+
+
+def test_get_public_listings_excludes_unavailable_listings(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="unavailable",
+    )
+
+    results = get_public_listings(db_session, "om")
+
+    assert results == []
+
+
+def test_get_public_listings_excludes_expired_listings(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+    )
+
+    results = get_public_listings(db_session, "om")
+
+    assert results == []
+
+
+def test_get_public_listings_excludes_active_holds(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        hold_expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+
+    results = get_public_listings(db_session, "om")
+
+    assert results == []
+
+
+def test_get_public_listings_excludes_inactive_owners(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    user.is_active = False
+
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+    )
+
+    results = get_public_listings(db_session, "om")
+
+    assert results == []
+
+
+def test_get_public_listing_returns_none_for_non_public_listing(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        lifecycle_status="pending_review",
+    )
+
+    result = get_public_listing(db_session, listing.id, "om")
+
+    assert result is None
+
+
+def test_get_public_listing_returns_public_details(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+    )
+
+    result = get_public_listing(db_session, listing.id, "om")
+
+    assert result is not None
+    assert result.id == listing.id
+    assert result.monthly_rent == Decimal("15000.00")
+
+
+def test_public_listing_response_does_not_expose_private_fields(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+    )
+
+    result = get_public_listing(db_session, listing.id, "om")
+
+    assert result is not None
+
+    response_fields = set(result.model_dump().keys())
+
+    assert "owner_id" not in response_fields
+    assert "phone_number" not in response_fields
+    assert "password_hash" not in response_fields
+    assert "storage_key" not in response_fields
+
+
+def test_get_recently_rented_listings_returns_recent_records(
+    db_session,
+    monkeypatch,
+):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "RECENTLY_RENTED_DISPLAY_DAYS", 30)
+
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=datetime.now(UTC) - timedelta(days=5),
+    )
+
+    results = get_recently_rented_listings(db_session, "om")
+
+    assert len(results) == 1
+    assert results[0].id == listing.id
+
+
+def test_get_recently_rented_listings_excludes_old_records(
+    db_session,
+    monkeypatch,
+):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "RECENTLY_RENTED_DISPLAY_DAYS", 30)
+
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=datetime.now(UTC) - timedelta(days=40),
+    )
+
+    results = get_recently_rented_listings(db_session, "om")
+
+    assert results == []
+
+
+@pytest.mark.parametrize(
+    "entity_name",
+    [
+        "category",
+        "property_type",
+        "town",
+        "neighborhood",
+        "area",
+    ],
+)
+def test_get_public_listings_excludes_inactive_dependencies(
+    db_session,
+    entity_name,
+):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    entities = {
+        "category": property_type.category,
+        "property_type": property_type,
+        "town": area.neighborhood.town,
+        "neighborhood": area.neighborhood,
+        "area": area,
+    }
+
+    entities[entity_name].is_active = False
+
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+    )
+
+    results = get_public_listings(db_session, "om")
+
+    assert results == []
+
+
+def test_get_public_listings_rejects_missing_category_translation(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+
+    property_type.category.translations.clear()
+
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+    )
+
+    with pytest.raises(MissingTranslationError):
+        get_public_listings(db_session, "om")

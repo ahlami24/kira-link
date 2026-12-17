@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -7,9 +8,21 @@ from sqlalchemy import select
 
 from app.core.database import get_db
 from app.main import app
-from app.modules.catalogue.models import PropertyCategory, PropertyType
+from app.modules.catalogue.models import (
+    CategoryTranslation,
+    PropertyCategory,
+    PropertyType,
+    PropertyTypeTranslation,
+)
 from app.modules.listings.models import Listing
-from app.modules.locations.models import Area, Neighborhood, Town
+from app.modules.locations.models import (
+    Area,
+    AreaTranslation,
+    Neighborhood,
+    NeighborhoodTranslation,
+    Town,
+    TownTranslation,
+)
 from app.modules.users.models import User
 
 
@@ -311,3 +324,236 @@ def test_create_listing_rejects_protected_fields(
     )
 
     assert response.status_code == 422
+
+
+def create_public_listing_dependencies(db_session):
+    property_type, area = create_listing_dependencies(db_session)
+
+    category = property_type.category
+    neighborhood = area.neighborhood
+    town = neighborhood.town
+
+    db_session.add_all(
+        [
+            CategoryTranslation(
+                category_id=category.id,
+                locale="om",
+                label="Mana jireenyaa",
+            ),
+            CategoryTranslation(
+                category_id=category.id,
+                locale="en",
+                label="Residential",
+            ),
+            PropertyTypeTranslation(
+                property_type_id=property_type.id,
+                locale="om",
+                label="Mana",
+            ),
+            PropertyTypeTranslation(
+                property_type_id=property_type.id,
+                locale="en",
+                label="House",
+            ),
+            TownTranslation(
+                town_id=town.id,
+                locale="om",
+                label="Shashamane",
+            ),
+            TownTranslation(
+                town_id=town.id,
+                locale="en",
+                label="Shashamane",
+            ),
+            NeighborhoodTranslation(
+                neighborhood_id=neighborhood.id,
+                locale="om",
+                label="Abosto",
+            ),
+            NeighborhoodTranslation(
+                neighborhood_id=neighborhood.id,
+                locale="en",
+                label="Abosto",
+            ),
+            AreaTranslation(
+                area_id=area.id,
+                locale="om",
+                label="Naannoo 01",
+            ),
+            AreaTranslation(
+                area_id=area.id,
+                locale="en",
+                label="Area 01",
+            ),
+        ]
+    )
+
+    db_session.flush()
+
+    return property_type, area
+
+
+def create_public_listing(
+    db_session,
+    owner,
+    property_type,
+    area,
+    **overrides,
+):
+    listing_data = {
+        "owner_id": owner.id,
+        "property_type_id": property_type.id,
+        "area_id": area.id,
+        "monthly_rent": Decimal("15000.00"),
+        "size_sqm": Decimal("120.50"),
+        "description": "Spacious property.",
+        "location_detail": "Near the main road",
+        "lifecycle_status": "published",
+        "availability_status": "available",
+    }
+    listing_data.update(overrides)
+
+    listing = Listing(**listing_data)
+    db_session.add(listing)
+    db_session.flush()
+
+    return listing
+
+
+def test_anonymous_user_can_browse_public_listings(client, db_session):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+    )
+
+    response = client.get("/listings")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert len(data) == 1
+    assert data[0]["id"] == str(listing.id)
+    assert data[0]["category"]["label"] == "Mana jireenyaa"
+    assert data[0]["property_type"]["label"] == "Mana"
+    assert data[0]["location"]["town"]["label"] == "Shashamane"
+
+
+def test_public_listings_support_english_locale(client, db_session):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+
+    create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+    )
+
+    response = client.get("/listings?locale=en")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data[0]["category"]["label"] == "Residential"
+    assert data[0]["property_type"]["label"] == "House"
+
+
+def test_public_listing_details_are_available_anonymously(
+    client,
+    db_session,
+):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+    )
+
+    response = client.get(f"/listings/{listing.id}")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["id"] == str(listing.id)
+    assert Decimal(data["monthly_rent"]) == Decimal("15000.00")
+    assert data["location_detail"] == "Near the main road"
+
+    assert "owner_id" not in data
+    assert "phone_number" not in data
+    assert "password_hash" not in data
+    assert "storage_key" not in data
+
+
+def test_public_listing_details_return_404_for_non_public_listing(
+    client,
+    db_session,
+):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        lifecycle_status="pending_review",
+    )
+
+    response = client.get(f"/listings/{listing.id}")
+
+    assert response.status_code == 404
+
+
+def test_public_listing_details_return_404_for_unknown_id(client):
+    response = client.get(f"/listings/{uuid4()}")
+
+    assert response.status_code == 404
+
+
+def test_recently_rented_endpoint_returns_recent_listings(
+    client,
+    db_session,
+):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=datetime.now(UTC),
+    )
+
+    response = client.get("/listings/recently-rented")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert len(data) == 1
+    assert data[0]["id"] == str(listing.id)
+
+
+def test_public_listing_rejects_unsupported_locale(client):
+    response = client.get("/listings?locale=fr")
+
+    assert response.status_code == 422
+
+
+def test_recently_rented_endpoint_is_not_treated_as_listing_id(client):
+    response = client.get("/listings/recently-rented")
+
+    assert response.status_code == 200
