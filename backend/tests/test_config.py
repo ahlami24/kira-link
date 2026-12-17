@@ -47,3 +47,60 @@ def test_rejects_invalid_recently_rented_display_days(days):
             JWT_SECRET_KEY=SecretStr("x" * 32),
             RECENTLY_RENTED_DISPLAY_DAYS=days,
         )
+
+
+def test_photo_storage_settings_defaults():
+    settings = Settings(
+        DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+        JWT_SECRET_KEY=SecretStr("x" * 32),
+    )
+
+    assert settings.STORAGE_PROVIDER == "local"
+    assert settings.LOCAL_STORAGE_PATH.name == "uploads"
+    assert settings.AZURE_STORAGE_CONNECTION_STRING is None
+    assert settings.AZURE_STORAGE_CONTAINER == "listing-photos"
+    assert settings.MAX_PHOTO_SIZE_BYTES == 5 * 1024 * 1024
+    assert settings.MAX_PHOTOS_PER_LISTING == 10
+
+
+def test_accepts_azure_storage_configuration():
+    settings = Settings(
+        DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+        JWT_SECRET_KEY=SecretStr("x" * 32),
+        STORAGE_PROVIDER="azure",
+        AZURE_STORAGE_CONNECTION_STRING="test-connection-string",
+    )
+
+    assert settings.STORAGE_PROVIDER == "azure"
+    assert (
+        settings.AZURE_STORAGE_CONNECTION_STRING.get_secret_value()
+        == "test-connection-string"
+    )
+
+
+@pytest.mark.parametrize("provider", ["aws", "gcp", "invalid"])
+def test_rejects_unsupported_storage_provider(provider):
+    with pytest.raises(ValidationError):
+        Settings(
+            DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+            JWT_SECRET_KEY=SecretStr("x" * 32),
+            STORAGE_PROVIDER=provider,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("MAX_PHOTO_SIZE_BYTES", 0),
+        ("MAX_PHOTO_SIZE_BYTES", -1),
+        ("MAX_PHOTOS_PER_LISTING", 0),
+        ("MAX_PHOTOS_PER_LISTING", -1),
+    ],
+)
+def test_rejects_invalid_photo_limits(field, value):
+    with pytest.raises(ValidationError):
+        Settings(
+            DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+            JWT_SECRET_KEY=SecretStr("x" * 32),
+            **{field: value},
+        )

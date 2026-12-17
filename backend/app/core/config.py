@@ -18,6 +18,22 @@ class Settings(BaseSettings):
         default=30,
         gt=0,
     )
+    # File storage
+    STORAGE_PROVIDER: Literal["local", "azure"] = "local"
+    LOCAL_STORAGE_PATH: Path = PROJECT_ROOT / "uploads"
+
+    AZURE_STORAGE_CONNECTION_STRING: SecretStr | None = None
+    AZURE_STORAGE_CONTAINER: str = "listing-photos"
+
+    # Photo upload limits
+    MAX_PHOTO_SIZE_BYTES: int = Field(
+        default=5 * 1024 * 1024,
+        gt=0,
+    )
+    MAX_PHOTOS_PER_LISTING: int = Field(
+        default=10,
+        gt=0,
+    )
 
     @field_validator("JWT_SECRET_KEY")
     @classmethod
