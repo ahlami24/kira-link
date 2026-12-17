@@ -1,13 +1,19 @@
 import logging
 from decimal import Decimal
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select
 
 from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing, ListingPhoto
-from app.modules.listings.service import upload_listing_photo
+from app.modules.listings.service import (
+    ListingPhotoNotFoundError,
+    ListingPhotoStateConflictError,
+    delete_listing_photo,
+    upload_listing_photo,
+)
 from app.modules.locations.models import Area, Neighborhood, Town
 from app.modules.users.models import User
 
@@ -79,6 +85,24 @@ def create_listing(db_session, lifecycle_status="draft"):
     db_session.commit()
 
     return owner, listing
+
+
+def add_listing_photos(db_session, listing, storage, count):
+    photos = [
+        ListingPhoto(
+            listing_id=listing.id,
+            storage_key=f"listings/{listing.id}/photo-{position}",
+            position=position,
+        )
+        for position in range(count)
+    ]
+    db_session.add_all(photos)
+    db_session.commit()
+
+    for photo in photos:
+        storage.saved[photo.storage_key] = b"photo"
+
+    return photos
 
 
 def test_upload_persists_photo_metadata_and_storage_object(db_session):
@@ -265,3 +289,182 @@ def test_cleanup_failure_is_logged_without_hiding_database_failure(
     assert storage_key in caplog.text
     assert "Failed to clean up uploaded photo" in caplog.text
     assert "database persistence failed" in caplog.text
+
+
+def test_delete_removes_photo_metadata_and_storage_object(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    delete_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+    assert db_session.get(ListingPhoto, photo.id) is None
+    assert storage.deleted == [photo.storage_key]
+    assert photo.storage_key not in storage.saved
+
+
+@pytest.mark.parametrize("deleted_position", [0, 1, 3])
+def test_delete_compacts_remaining_photo_positions(
+    db_session,
+    deleted_position,
+):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=4)
+    deleted_photo = photos[deleted_position]
+
+    delete_listing_photo(
+        db_session,
+        listing.id,
+        deleted_photo.id,
+        owner.id,
+        storage,
+    )
+
+    remaining = db_session.scalars(
+        select(ListingPhoto)
+        .where(ListingPhoto.listing_id == listing.id)
+        .order_by(ListingPhoto.position)
+    ).all()
+    assert [photo.position for photo in remaining] == [0, 1, 2]
+    assert [photo.id for photo in remaining] == [
+        photo.id for photo in photos if photo.id != deleted_photo.id
+    ]
+
+
+def test_delete_unknown_listing_raises_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        delete_listing_photo(db_session, uuid4(), photo.id, owner.id, storage)
+
+    assert storage.deleted == []
+    assert db_session.get(ListingPhoto, photo.id) is not None
+
+
+def test_delete_listing_for_non_owner_raises_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    other_owner = User(
+        full_name="Other Owner",
+        phone_number="+251911000011",
+        password_hash="test-password-hash",
+    )
+    db_session.add(other_owner)
+    db_session.commit()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        delete_listing_photo(db_session, listing.id, photo.id, other_owner.id, storage)
+
+    assert storage.deleted == []
+    assert db_session.get(ListingPhoto, photo.id) is not None
+
+
+def test_delete_unknown_photo_raises_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        delete_listing_photo(db_session, listing.id, uuid4(), owner.id, storage)
+
+    assert storage.deleted == []
+
+
+def test_delete_photo_from_another_listing_raises_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    second_listing = Listing(
+        owner_id=owner.id,
+        property_type_id=listing.property_type_id,
+        area_id=listing.area_id,
+        monthly_rent=Decimal("1000.00"),
+        description="Second photo upload test listing.",
+        lifecycle_status="draft",
+        availability_status="available",
+    )
+    db_session.add(second_listing)
+    db_session.commit()
+    photo = add_listing_photos(db_session, second_listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        delete_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+    assert storage.deleted == []
+    assert db_session.get(ListingPhoto, photo.id) is not None
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["approved_unpaid", "published", "expired", "archived"],
+)
+def test_delete_rejects_disallowed_lifecycle_statuses(
+    db_session,
+    lifecycle_status,
+):
+    owner, listing = create_listing(db_session, lifecycle_status=lifecycle_status)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoStateConflictError):
+        delete_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+    assert storage.deleted == []
+    assert db_session.get(ListingPhoto, photo.id) is not None
+
+
+def test_delete_database_failure_rolls_back_without_deleting_storage(
+    db_session,
+    monkeypatch,
+):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+    database_error = RuntimeError("database commit failed")
+    monkeypatch.setattr(db_session, "commit", Mock(side_effect=database_error))
+
+    with pytest.raises(RuntimeError) as exc_info:
+        delete_listing_photo(
+            db_session,
+            listing.id,
+            photos[1].id,
+            owner.id,
+            storage,
+        )
+
+    assert exc_info.value is database_error
+    assert storage.deleted == []
+    remaining = db_session.scalars(
+        select(ListingPhoto)
+        .where(ListingPhoto.listing_id == listing.id)
+        .order_by(ListingPhoto.position)
+    ).all()
+    assert [photo.position for photo in remaining] == [0, 1, 2]
+    assert {photo.id for photo in remaining} == {photo.id for photo in photos}
+
+
+def test_delete_storage_failure_is_logged_after_database_success(
+    db_session,
+    caplog,
+):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    storage.delete_error = RuntimeError("storage unavailable")
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with caplog.at_level(logging.ERROR, logger="app.modules.listings.service"):
+        result = delete_listing_photo(
+            db_session,
+            listing.id,
+            photo.id,
+            owner.id,
+            storage,
+        )
+
+    assert result is None
+    assert db_session.get(ListingPhoto, photo.id) is None
+    assert storage.deleted == [photo.storage_key]
+    assert photo.storage_key in caplog.text
+    assert "Failed to delete stored photo" in caplog.text

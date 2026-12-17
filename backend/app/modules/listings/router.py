@@ -28,6 +28,7 @@ from app.modules.listings.service import (
     ListingPhotoStateConflictError,
     MissingTranslationError,
     create_listing,
+    delete_listing_photo,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
@@ -184,6 +185,37 @@ def upload_photo(
             detail="Listing not found.",
         ) from exc
     except (ListingPhotoStateConflictError, ListingPhotoLimitExceededError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.delete(
+    "/{listing_id}/photos/{photo_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_photo(
+    listing_id: UUID,
+    photo_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> None:
+    try:
+        delete_listing_photo(
+            db,
+            listing_id,
+            photo_id,
+            current_user.id,
+            storage,
+        )
+    except ListingPhotoNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing photo not found.",
+        ) from exc
+    except ListingPhotoStateConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),

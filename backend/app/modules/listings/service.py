@@ -122,6 +122,77 @@ def upload_listing_photo(
         raise
 
 
+def delete_listing_photo(
+    db: Session,
+    listing_id: UUID,
+    photo_id: UUID,
+    owner_id: UUID,
+    storage: StorageBackend,
+) -> None:
+    try:
+        listing = db.scalar(
+            select(Listing)
+            .where(
+                Listing.id == listing_id,
+                Listing.owner_id == owner_id,
+            )
+            .with_for_update()
+        )
+
+        if listing is None:
+            raise ListingPhotoNotFoundError
+
+        if listing.lifecycle_status not in {"draft", "pending_review", "rejected"}:
+            raise ListingPhotoStateConflictError(
+                "Photos cannot be deleted for this listing status."
+            )
+
+        photo = db.scalar(
+            select(ListingPhoto).where(
+                ListingPhoto.id == photo_id,
+                ListingPhoto.listing_id == listing.id,
+            )
+        )
+
+        if photo is None:
+            raise ListingPhotoNotFoundError
+
+        storage_key = photo.storage_key
+        listing_photos = db.scalars(
+            select(ListingPhoto)
+            .where(ListingPhoto.listing_id == listing.id)
+            .order_by(ListingPhoto.position, ListingPhoto.id)
+        ).all()
+        max_position = max(item.position for item in listing_photos)
+        remaining_photos = [item for item in listing_photos if item.id != photo.id]
+
+        db.delete(photo)
+        db.flush()
+
+        for offset, remaining_photo in enumerate(remaining_photos, start=1):
+            remaining_photo.position = max_position + offset
+        db.flush()
+
+        for position, remaining_photo in enumerate(remaining_photos):
+            remaining_photo.position = position
+        db.flush()
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Failed to roll back photo deletion transaction.")
+        raise
+
+    try:
+        storage.delete(storage_key)
+    except Exception:
+        logger.exception(
+            "Failed to delete stored photo %s after database deletion.",
+            storage_key,
+        )
+
+
 def resolve_translation(
     translations: list,
     requested_locale: ListingLocale,

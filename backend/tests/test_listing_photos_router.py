@@ -119,6 +119,18 @@ def create_listing(db_session, owner, lifecycle_status="draft"):
     return listing
 
 
+def add_photo(db_session, listing, storage, position=0):
+    photo = ListingPhoto(
+        listing_id=listing.id,
+        storage_key=f"listings/{listing.id}/photo-{position}",
+        position=position,
+    )
+    db_session.add(photo)
+    db_session.commit()
+    storage.saved[photo.storage_key] = b"photo"
+    return photo
+
+
 def make_image(image_format):
     image = Image.new("RGB", (2, 2), color=(200, 100, 50))
     contents = BytesIO()
@@ -131,6 +143,13 @@ def upload_photo(client, listing_id, headers, content, filename="upload.jpg"):
         f"/listings/{listing_id}/photos",
         headers=headers,
         files={"file": (filename, content, "image/jpeg")},
+    )
+
+
+def delete_photo(client, listing_id, photo_id, headers):
+    return client.delete(
+        f"/listings/{listing_id}/photos/{photo_id}",
+        headers=headers,
     )
 
 
@@ -344,3 +363,93 @@ def test_upload_enforces_photo_limit_and_sequential_positions(
     assert [response.json()["position"] for response in responses] == [0, 1]
     assert rejected_response.status_code == 409
     assert len(photo_storage.saved) == 2
+
+
+def test_delete_photo_returns_204_and_removes_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = delete_photo(client, listing.id, photo.id, headers)
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert db_session.get(ListingPhoto, photo.id) is None
+    assert photo.storage_key not in photo_storage.saved
+
+
+def test_delete_photo_requires_authentication(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = delete_photo(client, listing.id, photo.id, None)
+
+    assert response.status_code == 401
+    assert db_session.get(ListingPhoto, photo.id) is not None
+    assert photo.storage_key in photo_storage.saved
+
+
+def test_delete_unknown_listing_returns_404(client, db_session, photo_storage):
+    _, headers = register_and_login(client, db_session)
+
+    response = delete_photo(client, uuid4(), uuid4(), headers)
+
+    assert response.status_code == 404
+    assert photo_storage.deleted == []
+
+
+def test_delete_another_users_photo_returns_404(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    _, other_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+        full_name="Other User",
+    )
+
+    response = delete_photo(client, listing.id, photo.id, other_headers)
+
+    assert response.status_code == 404
+    assert db_session.get(ListingPhoto, photo.id) is not None
+    assert photo.storage_key in photo_storage.saved
+
+
+def test_delete_unknown_photo_returns_404(client, db_session, photo_storage):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = delete_photo(client, listing.id, uuid4(), headers)
+
+    assert response.status_code == 404
+    assert photo_storage.deleted == []
+
+
+def test_delete_photo_in_disallowed_listing_status_returns_409(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status="published")
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = delete_photo(client, listing.id, photo.id, headers)
+
+    assert response.status_code == 409
+    assert db_session.get(ListingPhoto, photo.id) is not None
+    assert photo.storage_key in photo_storage.saved
