@@ -6,7 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app.core.config import settings
 from app.core.database import get_db
+from app.core.security import create_access_token
 from app.main import app
 from app.modules.catalogue.models import (
     CategoryTranslation,
@@ -14,7 +16,7 @@ from app.modules.catalogue.models import (
     PropertyType,
     PropertyTypeTranslation,
 )
-from app.modules.listings.models import Listing
+from app.modules.listings.models import Listing, ListingPhoto
 from app.modules.locations.models import (
     Area,
     AreaTranslation,
@@ -122,6 +124,35 @@ def listing_payload(property_type, area, **overrides):
     return payload
 
 
+def create_listing_for_submission(
+    client,
+    db_session,
+    headers,
+    property_type,
+    area,
+):
+    response = client.post(
+        "/listings",
+        headers=headers,
+        json=listing_payload(property_type, area),
+    )
+    assert response.status_code == 201
+    return db_session.get(Listing, UUID(response.json()["id"]))
+
+
+def add_listing_photos(db_session, listing, count):
+    photos = [
+        ListingPhoto(
+            listing_id=listing.id,
+            storage_key=f"test/{listing.id}/{position}",
+            position=position,
+        )
+        for position in range(count)
+    ]
+    db_session.add_all(photos)
+    db_session.flush()
+
+
 def test_create_listing_successfully(client, db_session):
     user, headers = register_and_login(client, db_session)
     property_type, area = create_listing_dependencies(db_session)
@@ -189,6 +220,146 @@ def test_unauthenticated_user_cannot_create_listing(client, db_session):
     )
 
     assert response.status_code == 401
+
+
+def test_owner_can_submit_listing_with_minimum_photos(client, db_session):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    add_listing_photos(
+        db_session,
+        listing,
+        settings.MIN_PHOTOS_PER_LISTING,
+    )
+
+    response = client.post(f"/listings/{listing.id}/submit", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(listing.id)
+    assert response.json()["lifecycle_status"] == "pending_review"
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "pending_review"
+
+
+def test_submission_requires_minimum_photos_without_changing_status(
+    client,
+    db_session,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+
+    response = client.post(f"/listings/{listing.id}/submit", headers=headers)
+
+    assert response.status_code == 422
+    assert str(settings.MIN_PHOTOS_PER_LISTING) in response.json()["detail"]
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
+def test_rejected_listing_can_be_resubmitted_after_correction(client, db_session):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    listing.lifecycle_status = "rejected"
+    db_session.commit()
+
+    insufficient_response = client.post(
+        f"/listings/{listing.id}/submit",
+        headers=headers,
+    )
+    assert insufficient_response.status_code == 422
+    assert listing.lifecycle_status == "rejected"
+
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+    response = client.post(f"/listings/{listing.id}/submit", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["lifecycle_status"] == "pending_review"
+
+
+@pytest.mark.parametrize("lifecycle_status", ["pending_review", "published"])
+def test_submission_rejects_invalid_lifecycle_state(
+    client,
+    db_session,
+    lifecycle_status,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    listing.lifecycle_status = lifecycle_status
+    db_session.commit()
+
+    response = client.post(f"/listings/{listing.id}/submit", headers=headers)
+
+    assert response.status_code == 409
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == lifecycle_status
+
+
+def test_submission_requires_authentication(client, db_session):
+    response = client.post(f"/listings/{uuid4()}/submit")
+
+    assert response.status_code == 401
+
+
+def test_submission_hides_unknown_and_other_owner_listings(client, db_session):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        {"Authorization": f"Bearer {create_access_token(str(owner.id))}"},
+        property_type,
+        area,
+    )
+
+    other_user = User(
+        full_name="Other User",
+        phone_number="+251911000099",
+        password_hash="test-password-hash",
+    )
+    db_session.add(other_user)
+    db_session.commit()
+    other_headers = {
+        "Authorization": f"Bearer {create_access_token(str(other_user.id))}"
+    }
+
+    unknown_response = client.post(
+        f"/listings/{uuid4()}/submit",
+        headers=other_headers,
+    )
+    other_owner_response = client.post(
+        f"/listings/{listing.id}/submit",
+        headers=other_headers,
+    )
+
+    assert unknown_response.status_code == 404
+    assert other_owner_response.status_code == 404
 
 
 def test_create_listing_with_unknown_property_type_returns_404(

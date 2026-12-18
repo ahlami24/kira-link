@@ -34,6 +34,7 @@ from app.modules.listings.schemas import (
     PublicListingResponse,
 )
 from app.modules.listings.service import (
+    InsufficientListingPhotosError,
     InvalidAreaError,
     InvalidListingPhotoOrderError,
     InvalidPropertyTypeError,
@@ -41,6 +42,7 @@ from app.modules.listings.service import (
     ListingPhotoLimitExceededError,
     ListingPhotoNotFoundError,
     ListingPhotoStateConflictError,
+    ListingSubmissionStateConflictError,
     MissingTranslationError,
     create_listing,
     delete_listing_photo,
@@ -50,6 +52,7 @@ from app.modules.listings.service import (
     get_recently_rented_listings,
     reorder_listing_photos,
     replace_listing_photo,
+    submit_listing_for_review,
     upload_listing_photo,
 )
 from app.modules.users.models import User
@@ -204,6 +207,38 @@ def create_new_listing(
             detail=str(exc),
         ) from exc
     except InvalidSeatingCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/{listing_id}/submit",
+    response_model=ListingResponse,
+)
+def submit_listing(
+    listing_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        return submit_listing_for_review(
+            db,
+            listing_id,
+            current_user.id,
+        )
+    except ListingPhotoNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from exc
+    except ListingSubmissionStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except InsufficientListingPhotosError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),

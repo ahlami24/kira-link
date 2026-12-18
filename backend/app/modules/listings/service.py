@@ -53,6 +53,14 @@ class InvalidListingPhotoOrderError(Exception):
     pass
 
 
+class ListingSubmissionStateConflictError(Exception):
+    pass
+
+
+class InsufficientListingPhotosError(Exception):
+    pass
+
+
 def upload_listing_photo(
     db: Session,
     listing_id: UUID,
@@ -450,6 +458,56 @@ def create_listing(
     db.add(listing)
     db.commit()
     db.refresh(listing)
+
+    return listing
+
+
+def submit_listing_for_review(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+) -> Listing:
+    try:
+        listing = db.scalar(
+            select(Listing)
+            .where(
+                Listing.id == listing_id,
+                Listing.owner_id == owner_id,
+            )
+            .with_for_update()
+        )
+
+        if listing is None:
+            raise ListingPhotoNotFoundError
+
+        if listing.lifecycle_status not in {"draft", "rejected"}:
+            raise ListingSubmissionStateConflictError(
+                "Only draft or rejected listings can be submitted for review."
+            )
+
+        photo_count = db.scalar(
+            select(func.count())
+            .select_from(ListingPhoto)
+            .where(ListingPhoto.listing_id == listing.id)
+        )
+        photo_count = photo_count or 0
+
+        if photo_count < settings.MIN_PHOTOS_PER_LISTING:
+            raise InsufficientListingPhotosError(
+                "At least "
+                f"{settings.MIN_PHOTOS_PER_LISTING} photos are required "
+                "before submitting this listing."
+            )
+
+        listing.lifecycle_status = "pending_review"
+        db.commit()
+        db.refresh(listing)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Failed to roll back listing submission transaction.")
+        raise
 
     return listing
 

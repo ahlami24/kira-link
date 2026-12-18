@@ -5,24 +5,29 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.core.config import settings
 from app.modules.catalogue.models import (
     CategoryTranslation,
     PropertyCategory,
     PropertyType,
     PropertyTypeTranslation,
 )
-from app.modules.listings.models import Listing
+from app.modules.listings.models import Listing, ListingPhoto
 from app.modules.listings.schemas import ListingCreate
 from app.modules.listings.service import (
+    InsufficientListingPhotosError,
     InvalidAreaError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
+    ListingPhotoNotFoundError,
+    ListingSubmissionStateConflictError,
     MissingTranslationError,
     create_listing,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
     resolve_translation,
+    submit_listing_for_review,
 )
 from app.modules.locations.models import (
     Area,
@@ -103,6 +108,20 @@ def create_listing_data(property_type, area, **overrides):
     return ListingCreate(**data)
 
 
+def add_listing_photos(db_session, listing, count):
+    photos = [
+        ListingPhoto(
+            listing_id=listing.id,
+            storage_key=f"test/{listing.id}/{position}",
+            position=position,
+        )
+        for position in range(count)
+    ]
+    db_session.add_all(photos)
+    db_session.flush()
+    return photos
+
+
 def test_create_listing_successfully(db_session):
     user, property_type, area = create_listing_dependencies(db_session)
 
@@ -119,6 +138,104 @@ def test_create_listing_successfully(db_session):
     assert listing.monthly_rent == Decimal("15000.00")
     assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
+
+
+def test_submit_listing_for_review_successfully(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        user.id,
+        create_listing_data(property_type, area),
+    )
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+
+    submitted = submit_listing_for_review(db_session, listing.id, user.id)
+
+    assert submitted.id == listing.id
+    assert submitted.lifecycle_status == "pending_review"
+
+
+def test_submit_listing_requires_configured_minimum_photo_count(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        user.id,
+        create_listing_data(property_type, area),
+    )
+    add_listing_photos(
+        db_session,
+        listing,
+        settings.MIN_PHOTOS_PER_LISTING - 1,
+    )
+
+    with pytest.raises(
+        InsufficientListingPhotosError,
+        match=f"At least {settings.MIN_PHOTOS_PER_LISTING} photos are required",
+    ):
+        submit_listing_for_review(db_session, listing.id, user.id)
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
+def test_rejected_listing_can_be_resubmitted_after_adding_photos(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        user.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "rejected"
+    db_session.commit()
+
+    with pytest.raises(InsufficientListingPhotosError):
+        submit_listing_for_review(db_session, listing.id, user.id)
+
+    assert listing.lifecycle_status == "rejected"
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+
+    submitted = submit_listing_for_review(db_session, listing.id, user.id)
+
+    assert submitted.lifecycle_status == "pending_review"
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
+)
+def test_submit_listing_rejects_invalid_lifecycle_state(
+    db_session,
+    lifecycle_status,
+):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        user.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = lifecycle_status
+    db_session.commit()
+
+    with pytest.raises(ListingSubmissionStateConflictError):
+        submit_listing_for_review(db_session, listing.id, user.id)
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == lifecycle_status
+
+
+def test_submit_listing_hides_unknown_and_other_owner_listings(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        user.id,
+        create_listing_data(property_type, area),
+    )
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        submit_listing_for_review(db_session, uuid.uuid4(), user.id)
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        submit_listing_for_review(db_session, listing.id, uuid.uuid4())
 
 
 def test_create_listing_with_optional_fields(db_session):
