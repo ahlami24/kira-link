@@ -60,7 +60,57 @@ def test_photo_storage_settings_defaults():
     assert settings.AZURE_STORAGE_CONNECTION_STRING is None
     assert settings.AZURE_STORAGE_CONTAINER == "listing-photos"
     assert settings.MAX_PHOTO_SIZE_BYTES == 5 * 1024 * 1024
-    assert settings.MAX_PHOTOS_PER_LISTING == 10
+    assert settings.MIN_PHOTOS_PER_LISTING == 2
+    assert settings.MAX_PHOTOS_PER_LISTING == 5
+
+
+def test_accepts_custom_photo_count_limits():
+    settings = Settings(
+        DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+        JWT_SECRET_KEY=SecretStr("x" * 32),
+        MIN_PHOTOS_PER_LISTING=3,
+        MAX_PHOTOS_PER_LISTING=8,
+    )
+
+    assert settings.MIN_PHOTOS_PER_LISTING == 3
+    assert settings.MAX_PHOTOS_PER_LISTING == 8
+
+
+@pytest.mark.parametrize("minimum", [0, -1])
+def test_rejects_non_positive_minimum_photo_count(minimum):
+    with pytest.raises(ValidationError):
+        Settings(
+            DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+            JWT_SECRET_KEY=SecretStr("x" * 32),
+            MIN_PHOTOS_PER_LISTING=minimum,
+        )
+
+
+def test_rejects_minimum_photo_count_greater_than_maximum():
+    with pytest.raises(
+        ValidationError,
+        match=(
+            "MIN_PHOTOS_PER_LISTING must be less than or equal to "
+            "MAX_PHOTOS_PER_LISTING"
+        ),
+    ):
+        Settings(
+            DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+            JWT_SECRET_KEY=SecretStr("x" * 32),
+            MIN_PHOTOS_PER_LISTING=6,
+            MAX_PHOTOS_PER_LISTING=5,
+        )
+
+
+def test_accepts_equal_minimum_and_maximum_photo_counts():
+    settings = Settings(
+        DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+        JWT_SECRET_KEY=SecretStr("x" * 32),
+        MIN_PHOTOS_PER_LISTING=5,
+        MAX_PHOTOS_PER_LISTING=5,
+    )
+
+    assert settings.MIN_PHOTOS_PER_LISTING == settings.MAX_PHOTOS_PER_LISTING == 5
 
 
 def test_accepts_azure_storage_configuration():
