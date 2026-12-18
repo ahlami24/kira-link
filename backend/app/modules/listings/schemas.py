@@ -97,6 +97,12 @@ class PublicListingLocation(BaseModel):
     area: PublicLocationItem
 
 
+class PublicListingPhoto(BaseModel):
+    id: UUID
+    position: int
+    url: str
+
+
 class PublicListingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -110,5 +116,6 @@ class PublicListingResponse(BaseModel):
     category: PublicCatalogueItem
     property_type: PublicCatalogueItem
     location: PublicListingLocation
+    photos: list[PublicListingPhoto]
 
     created_at: datetime

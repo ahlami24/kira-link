@@ -140,17 +140,19 @@ def create_listing_for_submission(
     return db_session.get(Listing, UUID(response.json()["id"]))
 
 
-def add_listing_photos(db_session, listing, count):
+def add_listing_photos(db_session, listing, count, insertion_order=None):
+    positions = range(count) if insertion_order is None else insertion_order
     photos = [
         ListingPhoto(
             listing_id=listing.id,
             storage_key=f"test/{listing.id}/{position}",
             position=position,
         )
-        for position in range(count)
+        for position in positions
     ]
     db_session.add_all(photos)
     db_session.flush()
+    return photos
 
 
 def test_create_listing_successfully(client, db_session):
@@ -601,6 +603,12 @@ def test_anonymous_user_can_browse_public_listings(client, db_session):
         property_type,
         area,
     )
+    photos = add_listing_photos(
+        db_session,
+        listing,
+        2,
+        insertion_order=[1, 0],
+    )
 
     response = client.get("/listings")
 
@@ -613,6 +621,15 @@ def test_anonymous_user_can_browse_public_listings(client, db_session):
     assert data[0]["category"]["label"] == "Mana jireenyaa"
     assert data[0]["property_type"]["label"] == "Mana"
     assert data[0]["location"]["town"]["label"] == "Shashamane"
+    assert data[0]["photos"] == [
+        {
+            "id": str(photo.id),
+            "position": photo.position,
+            "url": f"/listings/{listing.id}/photos/{photo.id}/file",
+        }
+        for photo in sorted(photos, key=lambda photo: photo.position)
+    ]
+    assert "storage_key" not in response.text
 
 
 def test_public_listings_support_english_locale(client, db_session):
@@ -649,6 +666,7 @@ def test_public_listing_details_are_available_anonymously(
         property_type,
         area,
     )
+    photos = add_listing_photos(db_session, listing, 2)
 
     response = client.get(f"/listings/{listing.id}")
 
@@ -659,11 +677,35 @@ def test_public_listing_details_are_available_anonymously(
     assert data["id"] == str(listing.id)
     assert Decimal(data["monthly_rent"]) == Decimal("15000.00")
     assert data["location_detail"] == "Near the main road"
+    assert data["photos"] == [
+        {
+            "id": str(photo.id),
+            "position": photo.position,
+            "url": f"/listings/{listing.id}/photos/{photo.id}/file",
+        }
+        for photo in photos
+    ]
 
     assert "owner_id" not in data
     assert "phone_number" not in data
     assert "password_hash" not in data
     assert "storage_key" not in data
+
+
+def test_public_listing_without_photos_returns_empty_list(client, db_session):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+    )
+
+    response = client.get(f"/listings/{listing.id}")
+
+    assert response.status_code == 200
+    assert response.json()["photos"] == []
 
 
 def test_public_listing_details_return_404_for_non_public_listing(
@@ -707,6 +749,7 @@ def test_recently_rented_endpoint_returns_recent_listings(
         availability_status="rented",
         rented_at=datetime.now(UTC),
     )
+    photos = add_listing_photos(db_session, listing, 2)
 
     response = client.get("/listings/recently-rented")
 
@@ -716,6 +759,15 @@ def test_recently_rented_endpoint_returns_recent_listings(
 
     assert len(data) == 1
     assert data[0]["id"] == str(listing.id)
+    assert data[0]["photos"] == [
+        {
+            "id": str(photo.id),
+            "position": photo.position,
+            "url": f"/listings/{listing.id}/photos/{photo.id}/file",
+        }
+        for photo in photos
+    ]
+    assert "storage_key" not in response.text
 
 
 def test_public_listing_rejects_unsupported_locale(client):

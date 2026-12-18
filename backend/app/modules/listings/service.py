@@ -546,9 +546,32 @@ def _public_listing_statement():
     )
 
 
+def _get_public_listing_photos(
+    db: Session,
+    listing_ids: list[UUID],
+) -> dict[UUID, list[ListingPhoto]]:
+    if not listing_ids:
+        return {}
+
+    photos_by_listing_id: dict[UUID, list[ListingPhoto]] = {
+        listing_id: [] for listing_id in listing_ids
+    }
+    photos = db.scalars(
+        select(ListingPhoto)
+        .where(ListingPhoto.listing_id.in_(listing_ids))
+        .order_by(ListingPhoto.listing_id, ListingPhoto.position)
+    ).all()
+
+    for photo in photos:
+        photos_by_listing_id[photo.listing_id].append(photo)
+
+    return photos_by_listing_id
+
+
 def _build_public_listing(
     row,
     locale: ListingLocale,
+    photos: list[ListingPhoto],
 ) -> PublicListingResponse:
     (
         listing,
@@ -593,6 +616,14 @@ def _build_public_listing(
                 "label": resolve_translation(area.translations, locale),
             },
         },
+        photos=[
+            {
+                "id": photo.id,
+                "position": photo.position,
+                "url": f"/listings/{listing.id}/photos/{photo.id}/file",
+            }
+            for photo in photos
+        ],
         created_at=listing.created_at,
     )
 
@@ -637,8 +668,19 @@ def get_public_listings(
     )
 
     rows = db.execute(statement).all()
+    photos_by_listing_id = _get_public_listing_photos(
+        db,
+        [row[0].id for row in rows],
+    )
 
-    return [_build_public_listing(row, locale) for row in rows]
+    return [
+        _build_public_listing(
+            row,
+            locale,
+            photos_by_listing_id[row[0].id],
+        )
+        for row in rows
+    ]
 
 
 def get_public_listing(
@@ -658,7 +700,13 @@ def get_public_listing(
     if row is None:
         return None
 
-    return _build_public_listing(row, locale)
+    photos_by_listing_id = _get_public_listing_photos(db, [row[0].id])
+
+    return _build_public_listing(
+        row,
+        locale,
+        photos_by_listing_id[row[0].id],
+    )
 
 
 def get_recently_rented_listings(
@@ -674,5 +722,16 @@ def get_recently_rented_listings(
     )
 
     rows = db.execute(statement).all()
+    photos_by_listing_id = _get_public_listing_photos(
+        db,
+        [row[0].id for row in rows],
+    )
 
-    return [_build_public_listing(row, locale) for row in rows]
+    return [
+        _build_public_listing(
+            row,
+            locale,
+            photos_by_listing_id[row[0].id],
+        )
+        for row in rows
+    ]

@@ -108,14 +108,15 @@ def create_listing_data(property_type, area, **overrides):
     return ListingCreate(**data)
 
 
-def add_listing_photos(db_session, listing, count):
+def add_listing_photos(db_session, listing, count, insertion_order=None):
+    positions = range(count) if insertion_order is None else insertion_order
     photos = [
         ListingPhoto(
             listing_id=listing.id,
             storage_key=f"test/{listing.id}/{position}",
             position=position,
         )
-        for position in range(count)
+        for position in positions
     ]
     db_session.add_all(photos)
     db_session.flush()
@@ -525,6 +526,12 @@ def test_get_public_listings_returns_available_listings(db_session):
         property_type,
         area,
     )
+    photos = add_listing_photos(
+        db_session,
+        listing,
+        3,
+        insertion_order=[2, 0, 1],
+    )
 
     results = get_public_listings(db_session, "om")
 
@@ -538,6 +545,15 @@ def test_get_public_listings_returns_available_listings(db_session):
     assert result.location.town.label == "Shashamannee"
     assert result.location.neighborhood.label == "Abosto"
     assert result.location.area.label == "Naannoo 01"
+    assert [photo.position for photo in result.photos] == [0, 1, 2]
+    assert [photo.id for photo in result.photos] == [
+        photo.id for photo in sorted(photos, key=lambda photo: photo.position)
+    ]
+    assert [photo.url for photo in result.photos] == [
+        f"/listings/{listing.id}/photos/{photo.id}/file"
+        for photo in sorted(photos, key=lambda photo: photo.position)
+    ]
+    assert "storage_key" not in result.model_dump_json()
 
 
 def test_get_public_listings_excludes_unavailable_listings(db_session):
@@ -630,12 +646,32 @@ def test_get_public_listing_returns_public_details(db_session):
         property_type,
         area,
     )
+    photos = add_listing_photos(db_session, listing, 2)
 
     result = get_public_listing(db_session, listing.id, "om")
 
     assert result is not None
     assert result.id == listing.id
     assert result.monthly_rent == Decimal("15000.00")
+    assert [photo.id for photo in result.photos] == [photo.id for photo in photos]
+    assert [photo.url for photo in result.photos] == [
+        f"/listings/{listing.id}/photos/{photo.id}/file" for photo in photos
+    ]
+
+
+def test_get_public_listing_returns_empty_photos_when_listing_has_none(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+    )
+
+    result = get_public_listing(db_session, listing.id, "om")
+
+    assert result is not None
+    assert result.photos == []
 
 
 def test_public_listing_response_does_not_expose_private_fields(db_session):
@@ -678,11 +714,13 @@ def test_get_recently_rented_listings_returns_recent_records(
         availability_status="rented",
         rented_at=datetime.now(UTC) - timedelta(days=5),
     )
+    photos = add_listing_photos(db_session, listing, 2)
 
     results = get_recently_rented_listings(db_session, "om")
 
     assert len(results) == 1
     assert results[0].id == listing.id
+    assert [photo.id for photo in results[0].photos] == [photo.id for photo in photos]
 
 
 def test_get_recently_rented_listings_excludes_old_records(
