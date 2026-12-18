@@ -1,11 +1,24 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, get_storage_backend
+from app.core.dependencies import (
+    get_current_user,
+    get_optional_current_user,
+    get_storage_backend,
+)
 from app.modules.listings.photo_validation import (
     InvalidPhotoError,
     PhotoTooLargeError,
@@ -29,6 +42,7 @@ from app.modules.listings.service import (
     MissingTranslationError,
     create_listing,
     delete_listing_photo,
+    get_listing_photo,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
@@ -189,6 +203,39 @@ def upload_photo(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+
+
+@router.get(
+    "/{listing_id}/photos/{photo_id}/file",
+    response_class=Response,
+)
+def retrieve_photo_file(
+    listing_id: UUID,
+    photo_id: UUID,
+    current_user: User | None = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> Response:
+    try:
+        content, media_type = get_listing_photo(
+            db,
+            listing_id,
+            photo_id,
+            current_user.id if current_user is not None else None,
+            storage,
+        )
+    except ListingPhotoNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing photo not found.",
+        ) from exc
+    except (InvalidPhotoError, UnsupportedPhotoFormatError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Stored photo is unavailable.",
+        ) from exc
+
+    return Response(content=content, media_type=media_type)
 
 
 @router.delete(

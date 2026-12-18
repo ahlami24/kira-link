@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import BytesIO
 from uuid import UUID, uuid4
@@ -21,6 +22,7 @@ class FakeStorage:
     def __init__(self):
         self.saved = {}
         self.deleted = []
+        self.read_error = None
 
     def save(self, key, content):
         self.saved[key] = content
@@ -28,6 +30,14 @@ class FakeStorage:
     def delete(self, key):
         self.deleted.append(key)
         self.saved.pop(key, None)
+
+    def read(self, key):
+        if self.read_error is not None:
+            raise self.read_error
+        try:
+            return self.saved[key]
+        except KeyError:
+            raise FileNotFoundError(key) from None
 
 
 @pytest.fixture
@@ -149,6 +159,13 @@ def upload_photo(client, listing_id, headers, content, filename="upload.jpg"):
 def delete_photo(client, listing_id, photo_id, headers):
     return client.delete(
         f"/listings/{listing_id}/photos/{photo_id}",
+        headers=headers,
+    )
+
+
+def retrieve_photo(client, listing_id, photo_id, headers=None):
+    return client.get(
+        f"/listings/{listing_id}/photos/{photo_id}/file",
         headers=headers,
     )
 
@@ -453,3 +470,259 @@ def test_delete_photo_in_disallowed_listing_status_returns_409(
     assert response.status_code == 409
     assert db_session.get(ListingPhoto, photo.id) is not None
     assert photo.storage_key in photo_storage.saved
+
+
+@pytest.mark.parametrize(
+    ("image_format", "media_type"),
+    [
+        ("JPEG", "image/jpeg"),
+        ("PNG", "image/png"),
+        ("WEBP", "image/webp"),
+    ],
+)
+def test_owner_can_retrieve_private_photo_with_detected_media_type(
+    client,
+    db_session,
+    photo_storage,
+    image_format,
+    media_type,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    content = make_image(image_format)
+    photo_storage.saved[photo.storage_key] = content
+
+    response = retrieve_photo(client, listing.id, photo.id, headers)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == media_type
+    assert response.content == content
+    assert photo.storage_key.encode() not in response.content
+    assert all(photo.storage_key not in value for value in response.headers.values())
+    assert b"/tmp/" not in response.content
+
+
+def test_anonymous_visitor_can_retrieve_public_available_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status="published")
+    photo = add_photo(db_session, listing, photo_storage)
+    content = make_image("PNG")
+    photo_storage.saved[photo.storage_key] = content
+
+    response = retrieve_photo(client, listing.id, photo.id)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.content == content
+
+
+def test_authenticated_visitor_can_retrieve_public_available_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status="published")
+    photo = add_photo(db_session, listing, photo_storage)
+    content = make_image("WEBP")
+    photo_storage.saved[photo.storage_key] = content
+    _, visitor_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+        full_name="Photo Visitor",
+    )
+
+    response = retrieve_photo(client, listing.id, photo.id, visitor_headers)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/webp"
+    assert response.content == content
+
+
+def test_anonymous_visitor_can_retrieve_recently_rented_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status="published")
+    listing.availability_status = "rented"
+    listing.rented_at = datetime.now(UTC) - timedelta(days=1)
+    db_session.commit()
+    photo = add_photo(db_session, listing, photo_storage)
+    content = make_image("JPEG")
+    photo_storage.saved[photo.storage_key] = content
+
+    response = retrieve_photo(client, listing.id, photo.id)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.content == content
+
+
+def test_anonymous_visitor_cannot_retrieve_private_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = retrieve_photo(client, listing.id, photo.id)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Listing photo not found."}
+
+
+def test_non_owner_cannot_retrieve_private_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    _, visitor_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+        full_name="Other Photo User",
+    )
+
+    response = retrieve_photo(client, listing.id, photo.id, visitor_headers)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Listing photo not found."}
+
+
+def test_invalid_bearer_token_cannot_retrieve_public_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status="published")
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = retrieve_photo(
+        client,
+        listing.id,
+        photo.id,
+        {"Authorization": "Bearer invalid-token"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_unknown_listing_returns_404_for_photo_request(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = retrieve_photo(client, uuid4(), photo.id, headers)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Listing photo not found."}
+
+
+def test_unknown_photo_returns_404(client, db_session):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = retrieve_photo(client, listing.id, uuid4(), headers)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Listing photo not found."}
+
+
+def test_photo_from_another_listing_returns_404(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    other_listing = Listing(
+        owner_id=owner.id,
+        property_type_id=listing.property_type_id,
+        area_id=listing.area_id,
+        monthly_rent=Decimal("1000.00"),
+        description="Another photo listing.",
+        lifecycle_status="draft",
+        availability_status="available",
+    )
+    db_session.add(other_listing)
+    db_session.commit()
+    photo = add_photo(db_session, other_listing, photo_storage)
+
+    response = retrieve_photo(client, listing.id, photo.id, headers)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Listing photo not found."}
+
+
+def test_missing_storage_object_returns_404_without_exposing_key(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    photo_storage.saved.pop(photo.storage_key)
+
+    response = retrieve_photo(client, listing.id, photo.id, headers)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Listing photo not found."}
+    assert photo.storage_key not in response.text
+
+
+@pytest.mark.parametrize(
+    "content_kind",
+    ["malformed", "unsupported"],
+)
+def test_invalid_stored_photo_returns_generic_500_without_details(
+    client,
+    db_session,
+    photo_storage,
+    content_kind,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    content = b"not an image" if content_kind == "malformed" else make_image("GIF")
+    photo_storage.saved[photo.storage_key] = content
+
+    response = retrieve_photo(client, listing.id, photo.id, headers)
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Stored photo is unavailable."}
+    assert photo.storage_key not in response.text
+    assert "Only JPEG" not in response.text
+    assert "valid image" not in response.text
+
+
+def test_unexpected_storage_error_is_not_converted_to_not_found(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    photo_storage.read_error = RuntimeError("storage unavailable")
+
+    with pytest.raises(RuntimeError, match="storage unavailable"):
+        retrieve_photo(client, listing.id, photo.id, headers)
