@@ -119,3 +119,18 @@ class PublicListingResponse(BaseModel):
     photos: list[PublicListingPhoto]
 
     created_at: datetime
+
+
+class AdminListingOwnerResponse(BaseModel):
+    id: UUID
+    full_name: str
+    phone_number: str
+    email: str | None
+
+
+class AdminListingResponse(ListingResponse):
+    owner: AdminListingOwnerResponse
+    category: PublicCatalogueItem
+    property_type: PublicCatalogueItem
+    location: PublicListingLocation
+    photos: list[PublicListingPhoto]

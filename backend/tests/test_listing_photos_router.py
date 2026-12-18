@@ -627,6 +627,36 @@ def test_owner_can_retrieve_private_photo_with_detected_media_type(
     assert b"/tmp/" not in response.content
 
 
+def test_admin_can_retrieve_pending_review_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(
+        db_session,
+        owner,
+        lifecycle_status="pending_review",
+    )
+    admin, headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+        full_name="Photo Admin",
+    )
+    admin.is_admin = True
+    db_session.commit()
+    photo = add_photo(db_session, listing, photo_storage)
+    content = make_image("JPEG")
+    photo_storage.saved[photo.storage_key] = content
+
+    response = retrieve_photo(client, listing.id, photo.id, headers)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.content == content
+
+
 def test_anonymous_visitor_can_retrieve_public_available_photo(
     client,
     db_session,

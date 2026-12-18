@@ -10,6 +10,7 @@ from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing, ListingPhoto
 from app.modules.listings.photo_validation import get_photo_media_type
 from app.modules.listings.schemas import (
+    AdminListingResponse,
     ListingCreate,
     ListingLocale,
     PublicListingResponse,
@@ -349,6 +350,7 @@ def get_listing_photo(
     photo_id: UUID,
     current_user_id: UUID | None,
     storage: StorageBackend,
+    current_user_is_admin: bool = False,
 ) -> tuple[bytes, str]:
     listing = db.scalar(select(Listing).where(Listing.id == listing_id))
 
@@ -376,7 +378,16 @@ def get_listing_photo(
         is not None
     )
 
-    if not is_public and current_user_id != listing.owner_id:
+    is_admin_pending_review = (
+        current_user_id is not None
+        and current_user_is_admin
+        and listing.lifecycle_status == "pending_review"
+    )
+    if (
+        not is_public
+        and current_user_id != listing.owner_id
+        and not is_admin_pending_review
+    ):
         raise ListingPhotoNotFoundError
 
     try:
@@ -729,6 +740,79 @@ def get_recently_rented_listings(
 
     return [
         _build_public_listing(
+            row,
+            locale,
+            photos_by_listing_id[row[0].id],
+        )
+        for row in rows
+    ]
+
+
+def _build_admin_listing(
+    row,
+    locale: ListingLocale,
+    photos: list[ListingPhoto],
+) -> AdminListingResponse:
+    listing, owner, property_type, category, area, neighborhood, town = row
+    public_listing = _build_public_listing(
+        (listing, property_type, category, area, neighborhood, town),
+        locale,
+        photos,
+    )
+
+    return AdminListingResponse(
+        **public_listing.model_dump(),
+        property_type_id=listing.property_type_id,
+        area_id=listing.area_id,
+        lifecycle_status=listing.lifecycle_status,
+        availability_status=listing.availability_status,
+        updated_at=listing.updated_at,
+        owner={
+            "id": owner.id,
+            "full_name": owner.full_name,
+            "phone_number": owner.phone_number,
+            "email": owner.email,
+        },
+    )
+
+
+def get_pending_review_listings(
+    db: Session,
+    locale: ListingLocale,
+) -> list[AdminListingResponse]:
+    statement = (
+        select(
+            Listing,
+            User,
+            PropertyType,
+            PropertyCategory,
+            Area,
+            Neighborhood,
+            Town,
+        )
+        .join(User, Listing.owner_id == User.id)
+        .join(PropertyType, Listing.property_type_id == PropertyType.id)
+        .join(PropertyCategory, PropertyType.category_id == PropertyCategory.id)
+        .join(Area, Listing.area_id == Area.id)
+        .join(Neighborhood, Area.neighborhood_id == Neighborhood.id)
+        .join(Town, Neighborhood.town_id == Town.id)
+        .options(
+            selectinload(PropertyType.translations),
+            selectinload(PropertyCategory.translations),
+            selectinload(Area.translations),
+            selectinload(Neighborhood.translations),
+            selectinload(Town.translations),
+        )
+        .where(Listing.lifecycle_status == "pending_review")
+    )
+    rows = db.execute(statement).all()
+    photos_by_listing_id = _get_public_listing_photos(
+        db,
+        [row[0].id for row in rows],
+    )
+
+    return [
+        _build_admin_listing(
             row,
             locale,
             photos_by_listing_id[row[0].id],

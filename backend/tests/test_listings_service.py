@@ -4,6 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import event
 
 from app.core.config import settings
 from app.modules.catalogue.models import (
@@ -23,6 +24,7 @@ from app.modules.listings.service import (
     ListingSubmissionStateConflictError,
     MissingTranslationError,
     create_listing,
+    get_pending_review_listings,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
@@ -554,6 +556,83 @@ def test_get_public_listings_returns_available_listings(db_session):
         for photo in sorted(photos, key=lambda photo: photo.position)
     ]
     assert "storage_key" not in result.model_dump_json()
+
+
+def test_get_pending_review_listings_includes_review_data_and_batches_photos(
+    db_session,
+):
+    owner, property_type, area = create_public_listing_dependencies(db_session)
+    listings = [
+        create_public_listing(
+            db_session,
+            owner,
+            property_type,
+            area,
+            lifecycle_status="pending_review",
+        )
+        for _ in range(2)
+    ]
+    photos_by_listing = {
+        listing.id: add_listing_photos(
+            db_session,
+            listing,
+            2,
+            insertion_order=[1, 0],
+        )
+        for listing in listings
+    }
+    photo_queries = []
+
+    def capture_photo_query(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        lowered_statement = statement.lower()
+        if lowered_statement.lstrip().startswith("select") and (
+            "from listing_photos" in lowered_statement
+        ):
+            photo_queries.append(statement)
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", capture_photo_query)
+    try:
+        results = get_pending_review_listings(db_session, "om")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_photo_query)
+
+    assert len(results) == 2
+    assert len(photo_queries) == 1
+
+    results_by_id = {result.id: result for result in results}
+    for listing in listings:
+        result = results_by_id[listing.id]
+        photos = sorted(
+            photos_by_listing[listing.id],
+            key=lambda photo: photo.position,
+        )
+
+        assert result.lifecycle_status == "pending_review"
+        assert result.owner.id == owner.id
+        assert result.owner.full_name == owner.full_name
+        assert result.owner.phone_number == owner.phone_number
+        assert result.owner.email == owner.email
+        assert result.category.label == "Mana jireenyaa"
+        assert result.property_type.label == "Mana"
+        assert result.location.town.label == "Shashamannee"
+        assert [photo.position for photo in result.photos] == [0, 1]
+        assert [photo.id for photo in result.photos] == [photo.id for photo in photos]
+        assert [photo.url for photo in result.photos] == [
+            f"/listings/{listing.id}/photos/{photo.id}/file" for photo in photos
+        ]
+        assert "storage_key" not in result.model_dump_json()
+
+
+def test_get_pending_review_listings_returns_empty_queue(db_session):
+    assert get_pending_review_listings(db_session, "om") == []
 
 
 def test_get_public_listings_excludes_unavailable_listings(db_session):

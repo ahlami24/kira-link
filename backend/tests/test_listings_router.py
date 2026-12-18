@@ -708,6 +708,125 @@ def test_public_listing_without_photos_returns_empty_list(client, db_session):
     assert response.json()["photos"] == []
 
 
+def test_admin_can_retrieve_pending_review_listings(client, db_session):
+    admin, headers = register_and_login(client, db_session)
+    admin.is_admin = True
+    db_session.commit()
+    property_type, area = create_public_listing_dependencies(db_session)
+    listing = create_public_listing(
+        db_session,
+        admin,
+        property_type,
+        area,
+        lifecycle_status="pending_review",
+    )
+    photos = add_listing_photos(
+        db_session,
+        listing,
+        2,
+        insertion_order=[1, 0],
+    )
+
+    response = client.get(
+        "/listings/admin/pending-review",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+    data = response.json()[0]
+    assert data["id"] == str(listing.id)
+    assert data["lifecycle_status"] == "pending_review"
+    assert data["owner"] == {
+        "id": str(admin.id),
+        "full_name": admin.full_name,
+        "phone_number": admin.phone_number,
+        "email": admin.email,
+    }
+    assert data["category"]["label"] == "Mana jireenyaa"
+    assert data["property_type"]["label"] == "Mana"
+    assert data["location"]["town"]["label"] == "Shashamane"
+    assert data["photos"] == [
+        {
+            "id": str(photo.id),
+            "position": photo.position,
+            "url": f"/listings/{listing.id}/photos/{photo.id}/file",
+        }
+        for photo in sorted(photos, key=lambda photo: photo.position)
+    ]
+    assert "storage_key" not in response.text
+
+
+def test_non_admin_cannot_retrieve_pending_review_listings(client, db_session):
+    _, headers = register_and_login(client, db_session)
+
+    response = client.get(
+        "/listings/admin/pending-review",
+        headers=headers,
+    )
+
+    assert response.status_code == 403
+
+
+def test_pending_review_queue_requires_authentication(client):
+    response = client.get("/listings/admin/pending-review")
+
+    assert response.status_code == 401
+
+
+def test_pending_review_queue_excludes_other_lifecycle_states(client, db_session):
+    admin, headers = register_and_login(client, db_session)
+    admin.is_admin = True
+    db_session.commit()
+    property_type, area = create_public_listing_dependencies(db_session)
+
+    for lifecycle_status in [
+        "draft",
+        "rejected",
+        "published",
+        "approved_unpaid",
+        "expired",
+        "archived",
+    ]:
+        create_public_listing(
+            db_session,
+            admin,
+            property_type,
+            area,
+            lifecycle_status=lifecycle_status,
+        )
+
+    pending_listing = create_public_listing(
+        db_session,
+        admin,
+        property_type,
+        area,
+        lifecycle_status="pending_review",
+    )
+
+    response = client.get(
+        "/listings/admin/pending-review",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()] == [str(pending_listing.id)]
+
+
+def test_pending_review_queue_returns_empty_list(client, db_session):
+    admin, headers = register_and_login(client, db_session)
+    admin.is_admin = True
+    db_session.commit()
+
+    response = client.get(
+        "/listings/admin/pending-review",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
 def test_public_listing_details_return_404_for_non_public_listing(
     client,
     db_session,

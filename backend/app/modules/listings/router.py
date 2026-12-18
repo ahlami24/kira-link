@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import (
+    get_current_admin,
     get_current_user,
     get_optional_current_user,
     get_storage_backend,
@@ -26,6 +27,7 @@ from app.modules.listings.photo_validation import (
     read_validated_photo,
 )
 from app.modules.listings.schemas import (
+    AdminListingResponse,
     ListingCreate,
     ListingLocale,
     ListingPhotoReorderRequest,
@@ -47,6 +49,7 @@ from app.modules.listings.service import (
     create_listing,
     delete_listing_photo,
     get_listing_photo,
+    get_pending_review_listings,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
@@ -78,6 +81,24 @@ def browse_listings(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Public listing data is temporarily unavailable.",
+        ) from exc
+
+
+@router.get(
+    "/admin/pending-review",
+    response_model=list[AdminListingResponse],
+)
+def list_pending_review_listings(
+    locale: ListingLocale = Query(default="om"),
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(get_current_admin),
+):
+    try:
+        return get_pending_review_listings(db, locale)
+    except MissingTranslationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Pending listing data is temporarily unavailable.",
         ) from exc
 
 
@@ -352,6 +373,9 @@ def retrieve_photo_file(
             photo_id,
             current_user.id if current_user is not None else None,
             storage,
+            current_user_is_admin=(
+                current_user.is_admin if current_user is not None else False
+            ),
         )
     except ListingPhotoNotFoundError as exc:
         raise HTTPException(

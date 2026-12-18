@@ -1004,6 +1004,60 @@ def test_owner_can_retrieve_private_listing_photo(db_session):
     assert storage.read_keys == [photo.storage_key]
 
 
+def test_admin_can_retrieve_pending_review_listing_photo(db_session):
+    _, listing = create_listing(db_session, lifecycle_status="pending_review")
+    admin = User(
+        full_name="Photo Admin",
+        phone_number="+251911000019",
+        password_hash="test-password-hash",
+        is_admin=True,
+    )
+    db_session.add(admin)
+    db_session.commit()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    content = create_image_bytes("JPEG")
+    storage.saved[photo.storage_key] = content
+
+    result = get_listing_photo(
+        db_session,
+        listing.id,
+        photo.id,
+        admin.id,
+        storage,
+        current_user_is_admin=True,
+    )
+
+    assert result == (content, "image/jpeg")
+    assert storage.read_keys == [photo.storage_key]
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["draft", "rejected", "approved_unpaid", "expired", "archived"],
+)
+def test_admin_cannot_retrieve_private_photo_outside_pending_review(
+    db_session,
+    lifecycle_status,
+):
+    _, listing = create_listing(db_session, lifecycle_status=lifecycle_status)
+    admin_id = uuid4()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(
+            db_session,
+            listing.id,
+            photo.id,
+            admin_id,
+            storage,
+            current_user_is_admin=True,
+        )
+
+    assert storage.read_keys == []
+
+
 @pytest.mark.parametrize("current_user_kind", ["anonymous", "non_owner"])
 def test_private_listing_photo_is_not_available_to_non_owners(
     db_session,
