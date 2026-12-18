@@ -1,17 +1,26 @@
 import logging
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from io import BytesIO
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from PIL import Image
 from sqlalchemy import func, select
 
+from app.core.config import settings
 from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.photo_validation import (
+    InvalidPhotoError,
+    UnsupportedPhotoFormatError,
+)
 from app.modules.listings.service import (
     ListingPhotoNotFoundError,
     ListingPhotoStateConflictError,
     delete_listing_photo,
+    get_listing_photo,
     upload_listing_photo,
 )
 from app.modules.locations.models import Area, Neighborhood, Town
@@ -25,6 +34,8 @@ class FakeStorage:
         self.save_error = None
         self.save_error_after_write = None
         self.delete_error = None
+        self.read_error = None
+        self.read_keys = []
 
     def save(self, key, content):
         if self.save_error is not None:
@@ -38,6 +49,15 @@ class FakeStorage:
         if self.delete_error is not None:
             raise self.delete_error
         self.saved.pop(key, None)
+
+    def read(self, key):
+        self.read_keys.append(key)
+        if self.read_error is not None:
+            raise self.read_error
+        try:
+            return self.saved[key]
+        except KeyError:
+            raise FileNotFoundError(key) from None
 
 
 def create_listing(db_session, lifecycle_status="draft"):
@@ -103,6 +123,13 @@ def add_listing_photos(db_session, listing, storage, count):
         storage.saved[photo.storage_key] = b"photo"
 
     return photos
+
+
+def create_image_bytes(image_format):
+    image = Image.new("RGB", (2, 2), color="red")
+    output = BytesIO()
+    image.save(output, format=image_format)
+    return output.getvalue()
 
 
 def test_upload_persists_photo_metadata_and_storage_object(db_session):
@@ -468,3 +495,280 @@ def test_delete_storage_failure_is_logged_after_database_success(
     assert storage.deleted == [photo.storage_key]
     assert photo.storage_key in caplog.text
     assert "Failed to delete stored photo" in caplog.text
+
+
+def test_owner_can_retrieve_private_listing_photo(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    content = create_image_bytes("JPEG")
+    storage.saved[photo.storage_key] = content
+
+    result = get_listing_photo(
+        db_session,
+        listing.id,
+        photo.id,
+        owner.id,
+        storage,
+    )
+
+    assert result == (content, "image/jpeg")
+    assert storage.read_keys == [photo.storage_key]
+
+
+@pytest.mark.parametrize("current_user_kind", ["anonymous", "non_owner"])
+def test_private_listing_photo_is_not_available_to_non_owners(
+    db_session,
+    current_user_kind,
+):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    current_user_id = None
+    if current_user_kind == "non_owner":
+        current_user_id = uuid4()
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(
+            db_session,
+            listing.id,
+            photo.id,
+            current_user_id,
+            storage,
+        )
+
+    assert storage.read_keys == []
+
+
+@pytest.mark.parametrize("authenticated", [False, True])
+def test_public_available_listing_photo_is_available_to_visitors(
+    db_session,
+    authenticated,
+):
+    owner, listing = create_listing(db_session, lifecycle_status="published")
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    content = create_image_bytes("PNG")
+    storage.saved[photo.storage_key] = content
+
+    result = get_listing_photo(
+        db_session,
+        listing.id,
+        photo.id,
+        uuid4() if authenticated else None,
+        storage,
+    )
+
+    assert result == (content, "image/png")
+
+
+def test_recently_rented_listing_photo_is_public_within_display_period(
+    db_session,
+):
+    _, listing = create_listing(db_session, lifecycle_status="published")
+    listing.availability_status = "rented"
+    listing.rented_at = datetime.now(UTC) - timedelta(days=1)
+    db_session.commit()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    content = create_image_bytes("WEBP")
+    storage.saved[photo.storage_key] = content
+
+    result = get_listing_photo(db_session, listing.id, photo.id, None, storage)
+
+    assert result == (content, "image/webp")
+
+
+def test_recently_rented_listing_photo_is_private_outside_display_period(
+    db_session,
+):
+    _, listing = create_listing(db_session, lifecycle_status="published")
+    listing.availability_status = "rented"
+    listing.rented_at = datetime.now(UTC) - timedelta(
+        days=settings.RECENTLY_RENTED_DISPLAY_DAYS + 1
+    )
+    db_session.commit()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(db_session, listing.id, photo.id, None, storage)
+
+    assert storage.read_keys == []
+
+
+@pytest.mark.parametrize("visibility_blocker", ["expired", "active_hold"])
+def test_expired_or_held_listing_photo_is_private(
+    db_session,
+    visibility_blocker,
+):
+    _, listing = create_listing(db_session, lifecycle_status="published")
+    now = datetime.now(UTC)
+    if visibility_blocker == "expired":
+        listing.expires_at = now - timedelta(seconds=1)
+    else:
+        listing.hold_expires_at = now + timedelta(minutes=5)
+    db_session.commit()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(db_session, listing.id, photo.id, None, storage)
+
+    assert storage.read_keys == []
+
+
+@pytest.mark.parametrize(
+    "inactive_record",
+    ["owner", "category", "property_type", "town", "neighborhood", "area"],
+)
+def test_inactive_related_records_prevent_public_photo_access(
+    db_session,
+    inactive_record,
+):
+    owner, listing = create_listing(db_session, lifecycle_status="published")
+    property_type = db_session.get(PropertyType, listing.property_type_id)
+    area = db_session.get(Area, listing.area_id)
+    neighborhood = db_session.get(Neighborhood, area.neighborhood_id)
+    town = db_session.get(Town, neighborhood.town_id)
+    category = db_session.get(PropertyCategory, property_type.category_id)
+    records = {
+        "owner": owner,
+        "category": category,
+        "property_type": property_type,
+        "town": town,
+        "neighborhood": neighborhood,
+        "area": area,
+    }
+    records[inactive_record].is_active = False
+    db_session.commit()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(db_session, listing.id, photo.id, None, storage)
+
+    assert storage.read_keys == []
+
+
+def test_unknown_listing_photo_is_not_found(db_session):
+    _, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(db_session, uuid4(), photo.id, None, storage)
+
+    assert storage.read_keys == []
+
+
+def test_unknown_photo_is_not_found(db_session):
+    _, listing = create_listing(db_session)
+    storage = FakeStorage()
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(db_session, listing.id, uuid4(), None, storage)
+
+    assert storage.read_keys == []
+
+
+def test_photo_from_another_listing_is_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    other_listing = Listing(
+        owner_id=owner.id,
+        property_type_id=listing.property_type_id,
+        area_id=listing.area_id,
+        monthly_rent=Decimal("1000.00"),
+        description="Another listing.",
+        lifecycle_status="draft",
+        availability_status="available",
+    )
+    db_session.add(other_listing)
+    db_session.commit()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, other_listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+    assert storage.read_keys == []
+
+
+def test_missing_storage_object_is_not_found_without_exposing_key(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    storage.saved.pop(photo.storage_key)
+
+    with pytest.raises(ListingPhotoNotFoundError) as exc_info:
+        get_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+    assert str(exc_info.value) == ""
+    assert exc_info.value.__suppress_context__
+
+
+def test_unexpected_storage_error_is_propagated(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    storage_error = RuntimeError("storage unavailable")
+    storage.read_error = storage_error
+
+    with pytest.raises(RuntimeError) as exc_info:
+        get_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+    assert exc_info.value is storage_error
+
+
+@pytest.mark.parametrize(
+    ("image_format", "media_type"),
+    [
+        ("JPEG", "image/jpeg"),
+        ("PNG", "image/png"),
+        ("WEBP", "image/webp"),
+    ],
+)
+def test_listing_photo_media_type_is_detected_from_image_content(
+    db_session,
+    image_format,
+    media_type,
+):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    content = create_image_bytes(image_format)
+    storage.saved[photo.storage_key] = content
+
+    result = get_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+    assert result == (content, media_type)
+
+
+def test_malformed_stored_photo_is_rejected(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    storage.saved[photo.storage_key] = b"not an image"
+
+    with pytest.raises(InvalidPhotoError):
+        get_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+
+def test_truncated_stored_photo_is_rejected(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    storage.saved[photo.storage_key] = create_image_bytes("JPEG")[:-20]
+
+    with pytest.raises(InvalidPhotoError):
+        get_listing_photo(db_session, listing.id, photo.id, owner.id, storage)
+
+
+def test_unsupported_stored_photo_format_is_rejected(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    storage.saved[photo.storage_key] = create_image_bytes("GIF")
+
+    with pytest.raises(UnsupportedPhotoFormatError):
+        get_listing_photo(db_session, listing.id, photo.id, owner.id, storage)

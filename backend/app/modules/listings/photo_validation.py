@@ -37,7 +37,12 @@ def read_validated_photo(file: BinaryIO, max_size_bytes: int) -> bytes:
             raise PhotoTooLargeError("Uploaded photo exceeds the size limit.")
 
     photo_content = bytes(content)
+    _get_validated_image_format(photo_content)
 
+    return photo_content
+
+
+def _get_validated_image_format(photo_content: bytes) -> str:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -47,6 +52,7 @@ def read_validated_photo(file: BinaryIO, max_size_bytes: int) -> bytes:
                     raise UnsupportedPhotoFormatError(
                         "Only JPEG, PNG, and WebP photos are supported."
                     )
+                image_format = image.format
                 image.verify()
 
             with Image.open(BytesIO(photo_content)) as image:
@@ -64,4 +70,13 @@ def read_validated_photo(file: BinaryIO, max_size_bytes: int) -> bytes:
     ) as exc:
         raise InvalidPhotoError("Uploaded file is not a valid image.") from exc
 
-    return photo_content
+    return image_format
+
+
+def get_photo_media_type(content: bytes) -> str:
+    image_format = _get_validated_image_format(content)
+    return {
+        "JPEG": "image/jpeg",
+        "PNG": "image/png",
+        "WEBP": "image/webp",
+    }[image_format]

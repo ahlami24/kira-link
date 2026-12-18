@@ -2,12 +2,13 @@ import logging
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
 from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.photo_validation import get_photo_media_type
 from app.modules.listings.schemas import (
     ListingCreate,
     ListingLocale,
@@ -193,6 +194,50 @@ def delete_listing_photo(
         )
 
 
+def get_listing_photo(
+    db: Session,
+    listing_id: UUID,
+    photo_id: UUID,
+    current_user_id: UUID | None,
+    storage: StorageBackend,
+) -> tuple[bytes, str]:
+    listing = db.scalar(select(Listing).where(Listing.id == listing_id))
+
+    if listing is None:
+        raise ListingPhotoNotFoundError
+
+    photo = db.scalar(
+        select(ListingPhoto).where(
+            ListingPhoto.id == photo_id,
+            ListingPhoto.listing_id == listing.id,
+        )
+    )
+
+    if photo is None:
+        raise ListingPhotoNotFoundError
+
+    now = datetime.now(UTC)
+    is_public = (
+        db.execute(
+            _public_listing_statement().where(
+                Listing.id == listing.id,
+                _public_listing_visibility_condition(now),
+            )
+        ).first()
+        is not None
+    )
+
+    if not is_public and current_user_id != listing.owner_id:
+        raise ListingPhotoNotFoundError
+
+    try:
+        content = storage.read(photo.storage_key)
+    except FileNotFoundError:
+        raise ListingPhotoNotFoundError from None
+
+    return content, get_photo_media_type(content)
+
+
 def resolve_translation(
     translations: list,
     requested_locale: ListingLocale,
@@ -353,6 +398,33 @@ def _build_public_listing(
     )
 
 
+def _public_available_listing_condition(now: datetime):
+    return and_(
+        Listing.lifecycle_status == "published",
+        Listing.availability_status == "available",
+        or_(Listing.expires_at.is_(None), Listing.expires_at > now),
+        or_(Listing.hold_expires_at.is_(None), Listing.hold_expires_at <= now),
+    )
+
+
+def _recently_rented_listing_condition(now: datetime):
+    cutoff = now - timedelta(days=settings.RECENTLY_RENTED_DISPLAY_DAYS)
+    return and_(
+        Listing.lifecycle_status == "published",
+        Listing.availability_status == "rented",
+        Listing.rented_at.is_not(None),
+        Listing.rented_at >= cutoff,
+        Listing.rented_at <= now,
+    )
+
+
+def _public_listing_visibility_condition(now: datetime):
+    return or_(
+        _public_available_listing_condition(now),
+        _recently_rented_listing_condition(now),
+    )
+
+
 def get_public_listings(
     db: Session,
     locale: ListingLocale,
@@ -361,12 +433,7 @@ def get_public_listings(
 
     statement = (
         _public_listing_statement()
-        .where(
-            Listing.lifecycle_status == "published",
-            Listing.availability_status == "available",
-            or_(Listing.expires_at.is_(None), Listing.expires_at > now),
-            or_(Listing.hold_expires_at.is_(None), Listing.hold_expires_at <= now),
-        )
+        .where(_public_available_listing_condition(now))
         .order_by(Listing.created_at.desc())
     )
 
@@ -384,10 +451,7 @@ def get_public_listing(
 
     statement = _public_listing_statement().where(
         Listing.id == listing_id,
-        Listing.lifecycle_status == "published",
-        Listing.availability_status == "available",
-        or_(Listing.expires_at.is_(None), Listing.expires_at > now),
-        or_(Listing.hold_expires_at.is_(None), Listing.hold_expires_at <= now),
+        _public_available_listing_condition(now),
     )
 
     row = db.execute(statement).first()
@@ -403,17 +467,10 @@ def get_recently_rented_listings(
     locale: ListingLocale,
 ) -> list[PublicListingResponse]:
     now = datetime.now(UTC)
-    cutoff = now - timedelta(days=settings.RECENTLY_RENTED_DISPLAY_DAYS)
 
     statement = (
         _public_listing_statement()
-        .where(
-            Listing.lifecycle_status == "published",
-            Listing.availability_status == "rented",
-            Listing.rented_at.is_not(None),
-            Listing.rented_at >= cutoff,
-            Listing.rented_at <= now,
-        )
+        .where(_recently_rented_listing_condition(now))
         .order_by(Listing.rented_at.desc())
     )
 
