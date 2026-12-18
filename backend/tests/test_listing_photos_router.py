@@ -14,6 +14,10 @@ from app.core.dependencies import get_storage_backend
 from app.main import app
 from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.photo_validation import (
+    PhotoTooLargeError,
+    read_validated_photo,
+)
 from app.modules.locations.models import Area, Neighborhood, Town
 from app.modules.users.models import User
 
@@ -148,6 +152,47 @@ def make_image(image_format):
     return contents.getvalue()
 
 
+def test_sanitized_photo_size_limit_is_enforced(monkeypatch):
+    content = make_image("JPEG")
+    max_size_bytes = len(content)
+    monkeypatch.setattr(
+        "app.modules.listings.photo_validation._sanitize_photo",
+        lambda _content, _image_format: b"x" * (max_size_bytes + 1),
+    )
+
+    with pytest.raises(
+        PhotoTooLargeError,
+        match="Uploaded photo exceeds the size limit.",
+    ):
+        read_validated_photo(BytesIO(content), max_size_bytes)
+
+
+def make_image_with_exif(image_format, orientation=1):
+    image = Image.new("RGB", (3, 2))
+    image.putdata(
+        [
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 0),
+            (0, 255, 255),
+            (255, 0, 255),
+        ]
+    )
+    exif = Image.Exif()
+    exif[274] = orientation
+    exif[34853] = {
+        1: "N",
+        2: (40.0, 0.0, 0.0),
+        3: "W",
+        4: (74.0, 0.0, 0.0),
+    }
+
+    contents = BytesIO()
+    image.save(contents, format=image_format, exif=exif)
+    return contents.getvalue()
+
+
 def upload_photo(client, listing_id, headers, content, filename="upload.jpg"):
     return client.post(
         f"/listings/{listing_id}/photos",
@@ -221,6 +266,60 @@ def test_upload_returns_metadata_and_persists_photo(
     assert photo is not None
     assert photo.storage_key in photo_storage.saved
     assert "client-name-not-used.jpg" not in photo.storage_key
+
+
+@pytest.mark.parametrize("image_format", ["JPEG", "PNG", "WEBP"])
+def test_upload_removes_exif_gps_metadata_from_supported_formats(
+    client,
+    db_session,
+    photo_storage,
+    image_format,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    content = make_image_with_exif(image_format)
+
+    with Image.open(BytesIO(content)) as original:
+        assert original.getexif().get_ifd(34853)
+
+    response = upload_photo(client, listing.id, headers, content)
+
+    assert response.status_code == 201
+    photo = db_session.get(ListingPhoto, UUID(response.json()["id"]))
+    assert photo is not None
+    sanitized_content = photo_storage.saved[photo.storage_key]
+    with Image.open(BytesIO(sanitized_content)) as sanitized:
+        assert sanitized.format == image_format
+        sanitized.load()
+        assert not sanitized.getexif()
+
+
+def test_upload_applies_exif_orientation_before_removing_metadata(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    content = make_image_with_exif("PNG", orientation=6)
+
+    response = upload_photo(client, listing.id, headers, content)
+
+    assert response.status_code == 201
+    photo = db_session.get(ListingPhoto, UUID(response.json()["id"]))
+    assert photo is not None
+    with Image.open(BytesIO(photo_storage.saved[photo.storage_key])) as sanitized:
+        assert sanitized.format == "PNG"
+        assert sanitized.size == (2, 3)
+        assert list(sanitized.get_flattened_data()) == [
+            (255, 255, 0),
+            (255, 0, 0),
+            (0, 255, 255),
+            (0, 255, 0),
+            (255, 0, 255),
+            (0, 0, 255),
+        ]
+        assert not sanitized.getexif()
 
 
 def test_upload_requires_authentication(client, db_session, photo_storage):

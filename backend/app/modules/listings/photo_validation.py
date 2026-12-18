@@ -2,7 +2,7 @@ import warnings
 from io import BytesIO
 from typing import BinaryIO
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 _CHUNK_SIZE_BYTES = 64 * 1024
 _SUPPORTED_IMAGE_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
@@ -37,9 +37,12 @@ def read_validated_photo(file: BinaryIO, max_size_bytes: int) -> bytes:
             raise PhotoTooLargeError("Uploaded photo exceeds the size limit.")
 
     photo_content = bytes(content)
-    _get_validated_image_format(photo_content)
+    image_format = _get_validated_image_format(photo_content)
+    sanitized_content = _sanitize_photo(photo_content, image_format)
+    if len(sanitized_content) > max_size_bytes:
+        raise PhotoTooLargeError("Uploaded photo exceeds the size limit.")
 
-    return photo_content
+    return sanitized_content
 
 
 def _get_validated_image_format(photo_content: bytes) -> str:
@@ -71,6 +74,43 @@ def _get_validated_image_format(photo_content: bytes) -> str:
         raise InvalidPhotoError("Uploaded file is not a valid image.") from exc
 
     return image_format
+
+
+def _sanitize_photo(photo_content: bytes, image_format: str) -> bytes:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+
+            with Image.open(BytesIO(photo_content)) as image:
+                oriented_image = ImageOps.exif_transpose(image)
+                oriented_image.load()
+                has_alpha = "A" in oriented_image.getbands() or (
+                    "transparency" in oriented_image.info
+                )
+                mode = "RGBA" if has_alpha else "RGB"
+                pixel_image = oriented_image.convert(mode)
+
+                sanitized_image = Image.new(mode, pixel_image.size)
+                sanitized_image.putdata(pixel_image.get_flattened_data())
+
+                output = BytesIO()
+                sanitized_image.save(output, format=image_format)
+    except (
+        EOFError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        SyntaxError,
+        UnidentifiedImageError,
+        ValueError,
+    ) as exc:
+        raise InvalidPhotoError("Uploaded file is not a valid image.") from exc
+
+    sanitized_content = output.getvalue()
+    if _get_validated_image_format(sanitized_content) != image_format:
+        raise InvalidPhotoError("Sanitized image format does not match the upload.")
+
+    return sanitized_content
 
 
 def get_photo_media_type(content: bytes) -> str:
