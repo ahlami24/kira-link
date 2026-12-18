@@ -34,6 +34,7 @@ from app.modules.listings.schemas import (
     ListingPhotoResponse,
     ListingRejectionRequest,
     ListingResponse,
+    ListingUpdate,
     PublicListingResponse,
 )
 from app.modules.listings.service import (
@@ -49,6 +50,7 @@ from app.modules.listings.service import (
     ListingPhotoStateConflictError,
     ListingReviewStateConflictError,
     ListingSubmissionStateConflictError,
+    ListingUpdateStateConflictError,
     MissingTranslationError,
     approve_listing,
     create_listing,
@@ -63,6 +65,7 @@ from app.modules.listings.service import (
     reorder_listing_photos,
     replace_listing_photo,
     submit_listing_for_review,
+    update_listing,
     upload_listing_photo,
 )
 from app.modules.users.models import User
@@ -292,6 +295,50 @@ def create_new_listing(
             current_user.id,
             listing_data,
         )
+    except InvalidPropertyTypeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidAreaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidSeatingCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.patch(
+    "/{listing_id}",
+    response_model=ListingResponse,
+)
+def update_existing_listing(
+    listing_id: UUID,
+    listing_data: ListingUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        return update_listing(
+            db,
+            listing_id,
+            current_user.id,
+            listing_data,
+        )
+    except ListingNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from exc
+    except ListingUpdateStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except InvalidPropertyTypeError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

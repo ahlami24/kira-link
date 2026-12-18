@@ -257,6 +257,386 @@ def test_unauthenticated_user_cannot_create_listing(client, db_session):
     assert response.status_code == 401
 
 
+def test_owner_can_update_every_supported_listing_field(client, db_session):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(
+        db_session,
+        category_slug="halls",
+    )
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    alternate_property_type = PropertyType(
+        category_id=property_type.category_id,
+        slug="alternate-hall",
+    )
+    alternate_area = Area(
+        neighborhood_id=area.neighborhood_id,
+        slug="area-02",
+    )
+    db_session.add_all([alternate_property_type, alternate_area])
+    db_session.flush()
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=headers,
+        json={
+            "property_type_id": str(alternate_property_type.id),
+            "area_id": str(alternate_area.id),
+            "monthly_rent": "22500.00",
+            "size_sqm": "145.50",
+            "seating_capacity": 180,
+            "description": "  Updated hall description.  ",
+            "location_detail": "  Near the city center  ",
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["property_type_id"] == str(alternate_property_type.id)
+    assert data["area_id"] == str(alternate_area.id)
+    assert Decimal(data["monthly_rent"]) == Decimal("22500.00")
+    assert Decimal(data["size_sqm"]) == Decimal("145.50")
+    assert data["seating_capacity"] == 180
+    assert data["description"] == "Updated hall description."
+    assert data["location_detail"] == "Near the city center"
+    assert data["lifecycle_status"] == "draft"
+
+
+def test_owner_can_clear_optional_listing_fields(client, db_session):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(
+        db_session,
+        category_slug="halls",
+    )
+    create_response = client.post(
+        "/listings",
+        headers=headers,
+        json=listing_payload(
+            property_type,
+            area,
+            size_sqm="120.00",
+            seating_capacity=120,
+            location_detail="Original location",
+        ),
+    )
+    assert create_response.status_code == 201
+    listing = db_session.get(Listing, UUID(create_response.json()["id"]))
+    assert listing is not None
+    unchanged_fields = {
+        "id": str(listing.id),
+        "property_type_id": str(listing.property_type_id),
+        "area_id": str(listing.area_id),
+        "monthly_rent": "15000.00",
+        "description": "Spacious property.",
+        "lifecycle_status": "draft",
+        "availability_status": "available",
+    }
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=headers,
+        json={
+            "size_sqm": None,
+            "seating_capacity": None,
+            "location_detail": None,
+        },
+    )
+
+    assert response.status_code == 200
+    response_data = response.json()
+    assert response_data["size_sqm"] is None
+    assert response_data["seating_capacity"] is None
+    assert response_data["location_detail"] is None
+    for field, value in unchanged_fields.items():
+        assert response_data[field] == value
+
+    db_session.refresh(listing)
+    assert listing.size_sqm is None
+    assert listing.seating_capacity is None
+    assert listing.location_detail is None
+    assert str(listing.id) == unchanged_fields["id"]
+    assert str(listing.property_type_id) == unchanged_fields["property_type_id"]
+    assert str(listing.area_id) == unchanged_fields["area_id"]
+    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.description == unchanged_fields["description"]
+    assert listing.lifecycle_status == unchanged_fields["lifecycle_status"]
+    assert listing.availability_status == unchanged_fields["availability_status"]
+
+
+@pytest.mark.parametrize("lifecycle_status", ["draft", "rejected"])
+def test_owner_can_update_draft_and_rejected_listings(
+    client,
+    db_session,
+    lifecycle_status,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    listing.lifecycle_status = lifecycle_status
+    db_session.commit()
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=headers,
+        json={"monthly_rent": "17500.00"},
+    )
+
+    assert response.status_code == 200
+    assert Decimal(response.json()["monthly_rent"]) == Decimal("17500.00")
+
+
+def test_editing_rejected_listing_returns_latest_rejection_reason(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+    admin, _ = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+    reject_listing(db_session, listing.id, admin.id, "  Update the photos.  ")
+    review = db_session.scalar(
+        select(ListingReview).where(ListingReview.listing_id == listing.id)
+    )
+    assert review is not None
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=owner_headers,
+        json={"description": "Revised listing description."},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["description"] == "Revised listing description."
+    assert data["lifecycle_status"] == "rejected"
+    assert data["latest_review_decision"] == "rejected"
+    assert data["rejection_reason"] == "Update the photos."
+    db_session.refresh(review)
+    assert review.reason == "Update the photos."
+
+    mine_response = client.get("/listings/mine", headers=owner_headers)
+    assert mine_response.status_code == 200
+    mine_data = mine_response.json()[0]
+    assert mine_data["latest_review_decision"] == data["latest_review_decision"]
+    assert mine_data["rejection_reason"] == data["rejection_reason"]
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
+)
+def test_owner_cannot_update_listing_outside_editable_states(
+    client,
+    db_session,
+    lifecycle_status,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    listing.lifecycle_status = lifecycle_status
+    db_session.commit()
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=headers,
+        json={"description": "New description."},
+    )
+
+    assert response.status_code == 409
+    db_session.refresh(listing)
+    assert listing.description == "Spacious property."
+
+
+def test_owner_cannot_update_another_owners_listing(client, db_session):
+    owner, owner_headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+    other_owner = User(
+        full_name="Another Listing Owner",
+        phone_number="+251911000098",
+        password_hash="test-password-hash",
+    )
+    db_session.add(other_owner)
+    db_session.commit()
+    other_headers = {
+        "Authorization": f"Bearer {create_access_token(str(other_owner.id))}",
+    }
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=other_headers,
+        json={"description": "Unauthorized update."},
+    )
+
+    assert response.status_code == 404
+    db_session.refresh(listing)
+    assert listing.owner_id == owner.id
+    assert listing.description == "Spacious property."
+
+
+def test_update_listing_returns_404_for_unknown_listing(client, db_session):
+    _, headers = register_and_login(client, db_session)
+
+    response = client.patch(
+        f"/listings/{uuid4()}",
+        headers=headers,
+        json={"description": "Updated description."},
+    )
+
+    assert response.status_code == 404
+
+
+def test_unauthenticated_user_cannot_update_listing(client):
+    response = client.patch(
+        f"/listings/{uuid4()}",
+        json={"description": "Updated description."},
+    )
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("invalid_reference", ["property_type", "area"])
+def test_update_listing_rejects_unknown_references(
+    client,
+    db_session,
+    invalid_reference,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    field = f"{invalid_reference}_id"
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=headers,
+        json={field: str(uuid4())},
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("invalid_target", ["property_type", "area"])
+def test_update_listing_rejects_inactive_references(
+    client,
+    db_session,
+    invalid_target,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    if invalid_target == "property_type":
+        property_type.is_active = False
+        payload = {"property_type_id": str(property_type.id)}
+    else:
+        area.neighborhood.town.is_active = False
+        payload = {"area_id": str(area.id)}
+    db_session.commit()
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=headers,
+        json=payload,
+    )
+
+    assert response.status_code == 404
+
+
+def test_update_listing_rejects_seating_capacity_for_non_halls(
+    client,
+    db_session,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=headers,
+        json={"seating_capacity": 80},
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"description": "  "},
+        {"description": None},
+        {"monthly_rent": None},
+        {"monthly_rent": "0"},
+        {"size_sqm": "0"},
+    ],
+)
+def test_update_listing_rejects_invalid_payloads(client, db_session, payload):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+
+    response = client.patch(
+        f"/listings/{listing.id}",
+        headers=headers,
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+
 def test_owner_can_submit_listing_with_minimum_photos(client, db_session):
     _, headers = register_and_login(client, db_session)
     property_type, area = create_listing_dependencies(db_session)

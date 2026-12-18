@@ -14,7 +14,7 @@ from app.modules.catalogue.models import (
     PropertyTypeTranslation,
 )
 from app.modules.listings.models import Listing, ListingPhoto, ListingReview
-from app.modules.listings.schemas import ListingCreate
+from app.modules.listings.schemas import ListingCreate, ListingUpdate
 from app.modules.listings.service import (
     InsufficientListingPhotosError,
     InvalidAreaError,
@@ -25,6 +25,7 @@ from app.modules.listings.service import (
     ListingPhotoNotFoundError,
     ListingReviewStateConflictError,
     ListingSubmissionStateConflictError,
+    ListingUpdateStateConflictError,
     MissingTranslationError,
     approve_listing,
     create_listing,
@@ -36,6 +37,7 @@ from app.modules.listings.service import (
     reject_listing,
     resolve_translation,
     submit_listing_for_review,
+    update_listing,
 )
 from app.modules.locations.models import (
     Area,
@@ -159,6 +161,110 @@ def test_create_listing_successfully(db_session):
     assert listing.monthly_rent == Decimal("15000.00")
     assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
+
+
+def test_update_listing_applies_partial_updates(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+
+    updated = update_listing(
+        db_session,
+        listing.id,
+        owner.id,
+        ListingUpdate(
+            monthly_rent=Decimal("18000.00"),
+            location_detail="  Near the park  ",
+        ),
+    )
+
+    assert updated.monthly_rent == Decimal("18000.00")
+    assert updated.location_detail == "Near the park"
+    assert updated.description == "Spacious property."
+    assert updated.property_type_id == property_type.id
+    assert updated.area_id == area.id
+
+
+def test_update_listing_hides_unknown_and_other_owner_listings(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+
+    with pytest.raises(ListingNotFoundError):
+        update_listing(
+            db_session,
+            listing.id,
+            uuid.uuid4(),
+            ListingUpdate(description="Updated description."),
+        )
+
+    with pytest.raises(ListingNotFoundError):
+        update_listing(
+            db_session,
+            uuid.uuid4(),
+            owner.id,
+            ListingUpdate(description="Updated description."),
+        )
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
+)
+def test_update_listing_rejects_non_editable_lifecycle_states(
+    db_session,
+    lifecycle_status,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = lifecycle_status
+    db_session.commit()
+
+    with pytest.raises(ListingUpdateStateConflictError):
+        update_listing(
+            db_session,
+            listing.id,
+            owner.id,
+            ListingUpdate(description="Updated description."),
+        )
+
+    db_session.refresh(listing)
+    assert listing.description == "Spacious property."
+
+
+def test_update_listing_rolls_back_after_database_failure(db_session, monkeypatch):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+
+    def fail_commit():
+        raise RuntimeError("database commit failed")
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+
+    with pytest.raises(RuntimeError, match="database commit failed"):
+        update_listing(
+            db_session,
+            listing.id,
+            owner.id,
+            ListingUpdate(description="Updated description."),
+        )
+
+    db_session.refresh(listing)
+    assert listing.description == "Spacious property."
 
 
 def test_submit_listing_for_review_successfully(db_session):

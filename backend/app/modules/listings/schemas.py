@@ -3,9 +3,28 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ListingLocale = Literal["om", "en", "am"]
+
+
+def _normalize_description(value: str | None) -> str:
+    if value is None:
+        raise ValueError("Description cannot be empty.")
+
+    value = value.strip()
+    if not value:
+        raise ValueError("Description cannot be empty.")
+
+    return value
+
+
+def _normalize_location_detail(value: str | None) -> str | None:
+    if value is None:
+        return None
+
+    value = value.strip()
+    return value or None
 
 
 class ListingCreate(BaseModel):
@@ -29,22 +48,62 @@ class ListingCreate(BaseModel):
     @field_validator("description")
     @classmethod
     def normalize_description(cls, value: str) -> str:
-        value = value.strip()
-
-        if not value:
-            raise ValueError("Description cannot be empty.")
-
-        return value
+        return _normalize_description(value)
 
     @field_validator("location_detail")
     @classmethod
     def normalize_location_detail(cls, value: str | None) -> str | None:
+        return _normalize_location_detail(value)
+
+
+class ListingUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    property_type_id: UUID | None = None
+    area_id: UUID | None = None
+    monthly_rent: Decimal | None = Field(
+        default=None,
+        gt=0,
+        max_digits=12,
+        decimal_places=2,
+    )
+    size_sqm: Decimal | None = Field(
+        default=None,
+        gt=0,
+        max_digits=10,
+        decimal_places=2,
+    )
+    seating_capacity: int | None = Field(default=None, gt=0)
+    description: str | None = Field(default=None, min_length=1)
+    location_detail: str | None = Field(default=None, max_length=255)
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> "ListingUpdate":
+        if not self.model_fields_set:
+            raise ValueError("At least one field must be provided.")
+
+        return self
+
+    @field_validator("property_type_id", "area_id", "monthly_rent")
+    @classmethod
+    def reject_null_required_fields(cls, value):
         if value is None:
-            return None
+            raise ValueError("This field cannot be null.")
 
-        value = value.strip()
+        return value
 
-        return value or None
+    @field_validator("description")
+    @classmethod
+    def normalize_update_description(cls, value: str | None) -> str:
+        return _normalize_description(value)
+
+    @field_validator("location_detail")
+    @classmethod
+    def normalize_update_location_detail(
+        cls,
+        value: str | None,
+    ) -> str | None:
+        return _normalize_location_detail(value)
 
 
 class ListingRejectionRequest(BaseModel):

@@ -4,7 +4,11 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from app.modules.listings.schemas import ListingCreate, ListingRejectionRequest
+from app.modules.listings.schemas import (
+    ListingCreate,
+    ListingRejectionRequest,
+    ListingUpdate,
+)
 
 
 def valid_listing_data():
@@ -96,6 +100,40 @@ def test_listing_create_normalizes_description():
     listing = ListingCreate(**data)
 
     assert listing.description == "Spacious apartment."
+
+
+def test_listing_update_accepts_partial_fields_and_normalizes_values():
+    update = ListingUpdate(
+        description="  Updated description.  ",
+        location_detail="  Near the park  ",
+    )
+
+    assert update.model_dump(exclude_unset=True) == {
+        "description": "Updated description.",
+        "location_detail": "Near the park",
+    }
+
+
+def test_listing_update_rejects_empty_payload():
+    with pytest.raises(ValidationError):
+        ListingUpdate()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"property_type_id": None},
+        {"area_id": None},
+        {"monthly_rent": None},
+        {"description": None},
+        {"description": "  "},
+        {"monthly_rent": "0"},
+        {"size_sqm": "0"},
+    ],
+)
+def test_listing_update_rejects_invalid_values(payload):
+    with pytest.raises(ValidationError):
+        ListingUpdate(**payload)
 
 
 def test_listing_rejection_request_strips_reason():

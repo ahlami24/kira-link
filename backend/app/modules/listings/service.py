@@ -15,6 +15,7 @@ from app.modules.listings.schemas import (
     ListingCreate,
     ListingLocale,
     ListingResponse,
+    ListingUpdate,
     PublicListingResponse,
 )
 from app.modules.locations.models import Area, Neighborhood, Town
@@ -69,6 +70,10 @@ class ListingNotFoundError(Exception):
 
 
 class ListingReviewStateConflictError(Exception):
+    pass
+
+
+class ListingUpdateStateConflictError(Exception):
     pass
 
 
@@ -433,33 +438,8 @@ def create_listing(
     owner_id: UUID,
     listing_data: ListingCreate,
 ) -> Listing:
-    property_type = db.scalar(
-        select(PropertyType)
-        .join(PropertyCategory)
-        .where(
-            PropertyType.id == listing_data.property_type_id,
-            PropertyType.is_active.is_(True),
-            PropertyCategory.is_active.is_(True),
-        )
-    )
-
-    if property_type is None:
-        raise InvalidPropertyTypeError("Property type not found or inactive.")
-
-    area = db.scalar(
-        select(Area)
-        .join(Neighborhood)
-        .join(Town)
-        .where(
-            Area.id == listing_data.area_id,
-            Area.is_active.is_(True),
-            Neighborhood.is_active.is_(True),
-            Town.is_active.is_(True),
-        )
-    )
-
-    if area is None:
-        raise InvalidAreaError("Area, neighborhood, or town not found or inactive.")
+    property_type = _get_active_property_type(db, listing_data.property_type_id)
+    area = _get_active_area(db, listing_data.area_id)
 
     if (
         property_type.category.slug != "halls"
@@ -483,6 +463,126 @@ def create_listing(
     db.add(listing)
     db.commit()
     db.refresh(listing)
+
+    return listing
+
+
+def _get_active_property_type(
+    db: Session,
+    property_type_id: UUID,
+) -> PropertyType:
+    property_type = db.scalar(
+        select(PropertyType)
+        .join(PropertyCategory)
+        .where(
+            PropertyType.id == property_type_id,
+            PropertyType.is_active.is_(True),
+            PropertyCategory.is_active.is_(True),
+        )
+    )
+
+    if property_type is None:
+        raise InvalidPropertyTypeError("Property type not found or inactive.")
+
+    return property_type
+
+
+def _get_active_area(db: Session, area_id: UUID) -> Area:
+    area = db.scalar(
+        select(Area)
+        .join(Neighborhood)
+        .join(Town)
+        .where(
+            Area.id == area_id,
+            Area.is_active.is_(True),
+            Neighborhood.is_active.is_(True),
+            Town.is_active.is_(True),
+        )
+    )
+
+    if area is None:
+        raise InvalidAreaError("Area, neighborhood, or town not found or inactive.")
+
+    return area
+
+
+def update_listing(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+    listing_data: ListingUpdate,
+) -> Listing:
+    try:
+        listing = db.scalar(
+            select(Listing)
+            .where(
+                Listing.id == listing_id,
+                Listing.owner_id == owner_id,
+            )
+            .with_for_update()
+        )
+        if listing is None:
+            raise ListingNotFoundError
+
+        if listing.lifecycle_status not in {"draft", "rejected"}:
+            raise ListingUpdateStateConflictError(
+                "Only draft or rejected listings can be updated."
+            )
+
+        updates = listing_data.model_dump(exclude_unset=True)
+        effective_property_type_id = updates.get(
+            "property_type_id",
+            listing.property_type_id,
+        )
+        if "property_type_id" in updates or "seating_capacity" in updates:
+            property_type = _get_active_property_type(
+                db,
+                effective_property_type_id,
+            )
+            effective_seating_capacity = updates.get(
+                "seating_capacity",
+                listing.seating_capacity,
+            )
+            if (
+                effective_seating_capacity is not None
+                and property_type.category.slug != "halls"
+            ):
+                raise InvalidSeatingCapacityError(
+                    "Seating capacity is only allowed for halls."
+                )
+
+        if "area_id" in updates:
+            _get_active_area(db, updates["area_id"])
+
+        for field, value in updates.items():
+            setattr(listing, field, value)
+
+        latest_review = None
+        if listing.lifecycle_status == "rejected":
+            latest_review = db.scalar(
+                select(ListingReview)
+                .where(ListingReview.listing_id == listing.id)
+                .order_by(
+                    ListingReview.created_at.desc(),
+                    ListingReview.id.desc(),
+                )
+                .limit(1)
+            )
+
+        db.commit()
+        db.refresh(listing)
+        listing.latest_review_decision = (
+            latest_review.decision if latest_review is not None else None
+        )
+        listing.rejection_reason = (
+            latest_review.reason if latest_review is not None else None
+        )
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Failed to roll back listing update transaction.")
+        raise
 
     return listing
 
