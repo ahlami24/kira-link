@@ -76,7 +76,7 @@ def upload_listing_photo(
         if listing is None:
             raise ListingPhotoNotFoundError
 
-        if listing.lifecycle_status not in {"draft", "pending_review", "rejected"}:
+        if listing.lifecycle_status not in {"draft", "rejected"}:
             raise ListingPhotoStateConflictError(
                 "Photos cannot be uploaded for this listing status."
             )
@@ -146,7 +146,7 @@ def reorder_listing_photos(
         if listing is None:
             raise ListingPhotoNotFoundError
 
-        if listing.lifecycle_status not in {"draft", "pending_review", "rejected"}:
+        if listing.lifecycle_status not in {"draft", "rejected"}:
             raise ListingPhotoStateConflictError(
                 "Photos cannot be reordered for this listing status."
             )
@@ -212,7 +212,7 @@ def replace_listing_photo(
         if listing is None:
             raise ListingPhotoNotFoundError
 
-        if listing.lifecycle_status not in {"draft", "pending_review", "rejected"}:
+        if listing.lifecycle_status not in {"draft", "rejected"}:
             raise ListingPhotoStateConflictError(
                 "Photos cannot be replaced for this listing status."
             )
@@ -284,7 +284,7 @@ def delete_listing_photo(
         if listing is None:
             raise ListingPhotoNotFoundError
 
-        if listing.lifecycle_status not in {"draft", "pending_review", "rejected"}:
+        if listing.lifecycle_status not in {"draft", "rejected"}:
             raise ListingPhotoStateConflictError(
                 "Photos cannot be deleted for this listing status."
             )
@@ -443,7 +443,7 @@ def create_listing(
         seating_capacity=listing_data.seating_capacity,
         description=listing_data.description,
         location_detail=listing_data.location_detail,
-        lifecycle_status="pending_review",
+        lifecycle_status="draft",
         availability_status="available",
     )
 

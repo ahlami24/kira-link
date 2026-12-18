@@ -59,7 +59,7 @@ def test_listing_accepts_valid_record(db_session):
     db_session.commit()
 
     assert listing.id is not None
-    assert listing.lifecycle_status == "pending_review"
+    assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
 
 

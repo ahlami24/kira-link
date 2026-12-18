@@ -117,7 +117,7 @@ def test_create_listing_successfully(db_session):
     assert listing.property_type_id == property_type.id
     assert listing.area_id == area.id
     assert listing.monthly_rent == Decimal("15000.00")
-    assert listing.lifecycle_status == "pending_review"
+    assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
 
 
@@ -157,7 +157,7 @@ def test_create_listing_with_halls_seating_capacity(db_session):
     )
 
     assert listing.seating_capacity == 200
-    assert listing.lifecycle_status == "pending_review"
+    assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
 
 

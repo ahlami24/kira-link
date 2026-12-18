@@ -113,8 +113,8 @@ class Listing(Base):
     lifecycle_status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
-        default="pending_review",
-        server_default=text("'pending_review'"),
+        default="draft",
+        server_default=text("'draft'"),
     )
 
     availability_status: Mapped[str] = mapped_column(

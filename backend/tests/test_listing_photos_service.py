@@ -174,6 +174,22 @@ def test_upload_assigns_sequential_photo_positions(db_session):
     assert [photo.position for photo in photos] == [0, 1, 2]
 
 
+def test_upload_rejects_pending_review_listing(db_session):
+    owner, listing = create_listing(db_session, lifecycle_status="pending_review")
+    storage = FakeStorage()
+
+    with pytest.raises(ListingPhotoStateConflictError):
+        upload_listing_photo(
+            db_session,
+            listing.id,
+            owner.id,
+            b"validated image bytes",
+            storage,
+        )
+
+    assert storage.saved == {}
+
+
 def test_storage_save_failure_does_not_create_photo_record(db_session):
     owner, listing = create_listing(db_session)
     storage = FakeStorage()
@@ -435,7 +451,7 @@ def test_reorder_listing_rejects_non_owner(db_session):
 
 @pytest.mark.parametrize(
     "lifecycle_status",
-    ["approved_unpaid", "published", "expired", "archived"],
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
 )
 def test_reorder_rejects_disallowed_listing_lifecycle(
     db_session,
@@ -623,7 +639,7 @@ def test_replace_photo_from_another_listing_raises_not_found(db_session):
 
 @pytest.mark.parametrize(
     "lifecycle_status",
-    ["approved_unpaid", "published", "expired", "archived"],
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
 )
 def test_replace_rejects_disallowed_listing_lifecycle(
     db_session,
@@ -897,7 +913,7 @@ def test_delete_photo_from_another_listing_raises_not_found(db_session):
 
 @pytest.mark.parametrize(
     "lifecycle_status",
-    ["approved_unpaid", "published", "expired", "archived"],
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
 )
 def test_delete_rejects_disallowed_lifecycle_statuses(
     db_session,

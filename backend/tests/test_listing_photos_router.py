@@ -363,7 +363,7 @@ def test_upload_to_another_users_listing_returns_404(
     assert photo_storage.saved == {}
 
 
-@pytest.mark.parametrize("lifecycle_status", ["draft", "pending_review", "rejected"])
+@pytest.mark.parametrize("lifecycle_status", ["draft", "rejected"])
 def test_upload_is_allowed_for_editable_lifecycle_statuses(
     client,
     db_session,
@@ -379,7 +379,7 @@ def test_upload_is_allowed_for_editable_lifecycle_statuses(
 
 @pytest.mark.parametrize(
     "lifecycle_status",
-    ["approved_unpaid", "published", "expired", "archived"],
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
 )
 def test_upload_is_rejected_for_non_editable_lifecycle_statuses(
     client,
@@ -578,13 +578,15 @@ def test_delete_unknown_photo_returns_404(client, db_session, photo_storage):
     assert photo_storage.deleted == []
 
 
+@pytest.mark.parametrize("lifecycle_status", ["pending_review", "published"])
 def test_delete_photo_in_disallowed_listing_status_returns_409(
     client,
     db_session,
     photo_storage,
+    lifecycle_status,
 ):
     owner, headers = register_and_login(client, db_session)
-    listing = create_listing(db_session, owner, lifecycle_status="published")
+    listing = create_listing(db_session, owner, lifecycle_status=lifecycle_status)
     photo = add_photo(db_session, listing, photo_storage)
 
     response = delete_photo(client, listing.id, photo.id, headers)
@@ -1009,7 +1011,7 @@ def test_replace_photo_from_another_listing_returns_404(
 
 @pytest.mark.parametrize(
     "lifecycle_status",
-    ["approved_unpaid", "published", "expired", "archived"],
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
 )
 def test_replace_photo_rejects_disallowed_listing_lifecycle(
     client,
@@ -1286,7 +1288,7 @@ def test_reorder_rejects_duplicate_missing_and_foreign_photo_ids(
 
 @pytest.mark.parametrize(
     "lifecycle_status",
-    ["approved_unpaid", "published", "expired", "archived"],
+    ["pending_review", "approved_unpaid", "published", "expired", "archived"],
 )
 def test_reorder_rejects_disallowed_listing_lifecycle(
     client,

@@ -148,7 +148,7 @@ def test_create_listing_successfully(client, db_session):
     assert data["location_detail"] == "Near the main road"
     assert data["description"] == "Spacious property."
     assert data["seating_capacity"] is None
-    assert data["lifecycle_status"] == "pending_review"
+    assert data["lifecycle_status"] == "draft"
     assert data["availability_status"] == "available"
     assert "id" in data
     assert "created_at" in data
@@ -160,7 +160,7 @@ def test_create_listing_successfully(client, db_session):
     listing = db_session.scalar(select(Listing).where(Listing.id == UUID(data["id"])))
     assert listing is not None
     assert listing.owner_id == user.id
-    assert listing.lifecycle_status == "pending_review"
+    assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
 
 
