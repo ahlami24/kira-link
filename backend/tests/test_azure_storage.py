@@ -93,6 +93,17 @@ def test_reading_missing_container_error_is_propagated(azure_storage):
     assert exc_info.value is error
 
 
+def test_reading_resource_not_found_without_error_code_is_propagated(azure_storage):
+    storage, _, _, _, blob_client = azure_storage
+    error = ResourceNotFoundError(message="Resource not found")
+    blob_client.download_blob.side_effect = error
+
+    with pytest.raises(ResourceNotFoundError) as exc_info:
+        storage.read("photo.jpg")
+
+    assert exc_info.value is error
+
+
 def test_reading_other_azure_error_is_propagated(azure_storage):
     storage, _, _, _, blob_client = azure_storage
     error = ServiceRequestError("Request failed")
