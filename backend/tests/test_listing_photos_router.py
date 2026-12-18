@@ -171,6 +171,14 @@ def replace_photo(
     )
 
 
+def reorder_photos(client, listing_id, headers, photo_ids):
+    return client.patch(
+        f"/listings/{listing_id}/photos/reorder",
+        headers=headers,
+        json={"photo_ids": [str(photo_id) for photo_id in photo_ids]},
+    )
+
+
 def delete_photo(client, listing_id, photo_id, headers):
     return client.delete(
         f"/listings/{listing_id}/photos/{photo_id}",
@@ -1029,3 +1037,201 @@ def test_replace_photo_works_at_maximum_photo_count(
     assert response.json()["position"] == photos[1].position
     assert "storage_key" not in response.json()
     assert db_session.scalar(select(func.count()).select_from(ListingPhoto)) == 2
+
+
+def test_reorder_photos_returns_requested_order_without_storage_keys(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photos = [
+        add_photo(db_session, listing, photo_storage, position=position)
+        for position in range(3)
+    ]
+    requested_order = [photos[2], photos[0], photos[1]]
+
+    response = reorder_photos(
+        client,
+        listing.id,
+        headers,
+        [photo.id for photo in requested_order],
+    )
+
+    assert response.status_code == 200
+    response_data = response.json()
+    assert [photo["id"] for photo in response_data] == [
+        str(photo.id) for photo in requested_order
+    ]
+    assert [photo["position"] for photo in response_data] == [0, 1, 2]
+    assert all("storage_key" not in photo for photo in response_data)
+    persisted_photos = db_session.scalars(
+        select(ListingPhoto)
+        .where(ListingPhoto.listing_id == listing.id)
+        .order_by(ListingPhoto.position)
+    ).all()
+    assert [photo.id for photo in persisted_photos] == [
+        photo.id for photo in requested_order
+    ]
+
+
+def test_reorder_photos_requires_authentication(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photos = [
+        add_photo(db_session, listing, photo_storage, position=position)
+        for position in range(2)
+    ]
+
+    response = reorder_photos(
+        client,
+        listing.id,
+        None,
+        [photo.id for photo in photos],
+    )
+
+    assert response.status_code == 401
+
+
+def test_reorder_unknown_listing_returns_404(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photos = [
+        add_photo(db_session, listing, photo_storage, position=position)
+        for position in range(2)
+    ]
+
+    response = reorder_photos(
+        client,
+        uuid4(),
+        headers,
+        [photo.id for photo in photos],
+    )
+
+    assert response.status_code == 404
+
+
+def test_non_owner_cannot_reorder_photos(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photos = [
+        add_photo(db_session, listing, photo_storage, position=position)
+        for position in range(2)
+    ]
+    _, other_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+        full_name="Photo Reorder User",
+    )
+
+    response = reorder_photos(
+        client,
+        listing.id,
+        other_headers,
+        [photo.id for photo in photos],
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("invalid_order", ["duplicate", "missing", "foreign"])
+def test_reorder_rejects_duplicate_missing_and_foreign_photo_ids(
+    client,
+    db_session,
+    photo_storage,
+    invalid_order,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photos = [
+        add_photo(db_session, listing, photo_storage, position=position)
+        for position in range(3)
+    ]
+    if invalid_order == "duplicate":
+        photo_ids = [photos[0].id, photos[0].id, photos[1].id]
+    elif invalid_order == "missing":
+        photo_ids = [photos[0].id, photos[1].id]
+    else:
+        other_listing = Listing(
+            owner_id=owner.id,
+            property_type_id=listing.property_type_id,
+            area_id=listing.area_id,
+            monthly_rent=Decimal("1000.00"),
+            description="Foreign photo listing.",
+            lifecycle_status="draft",
+            availability_status="available",
+        )
+        db_session.add(other_listing)
+        db_session.commit()
+        foreign_photo = add_photo(db_session, other_listing, photo_storage)
+        photo_ids = [photos[0].id, photos[1].id, foreign_photo.id]
+
+    response = reorder_photos(client, listing.id, headers, photo_ids)
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["approved_unpaid", "published", "expired", "archived"],
+)
+def test_reorder_rejects_disallowed_listing_lifecycle(
+    client,
+    db_session,
+    photo_storage,
+    lifecycle_status,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status)
+    photos = [
+        add_photo(db_session, listing, photo_storage, position=position)
+        for position in range(2)
+    ]
+
+    response = reorder_photos(
+        client,
+        listing.id,
+        headers,
+        [photo.id for photo in photos],
+    )
+
+    assert response.status_code == 409
+
+
+@pytest.mark.parametrize("invalid_request", ["empty", "extra_field"])
+def test_reorder_request_schema_requires_photo_ids_and_forbids_extra_fields(
+    client,
+    db_session,
+    photo_storage,
+    invalid_request,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    request_body = (
+        {"photo_ids": []}
+        if invalid_request == "empty"
+        else {"photo_ids": [str(photo.id)], "unexpected": True}
+    )
+
+    response = client.patch(
+        f"/listings/{listing.id}/photos/reorder",
+        headers=headers,
+        json=request_body,
+    )
+
+    assert response.status_code == 422

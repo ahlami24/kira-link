@@ -17,10 +17,12 @@ from app.modules.listings.photo_validation import (
     UnsupportedPhotoFormatError,
 )
 from app.modules.listings.service import (
+    InvalidListingPhotoOrderError,
     ListingPhotoNotFoundError,
     ListingPhotoStateConflictError,
     delete_listing_photo,
     get_listing_photo,
+    reorder_listing_photos,
     replace_listing_photo,
     upload_listing_photo,
 )
@@ -317,6 +319,164 @@ def test_cleanup_failure_is_logged_without_hiding_database_failure(
     assert storage_key in caplog.text
     assert "Failed to clean up uploaded photo" in caplog.text
     assert "database persistence failed" in caplog.text
+
+
+def test_reorders_photos_and_preserves_photo_metadata(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+    original_metadata = {
+        photo.id: (photo.storage_key, photo.created_at) for photo in photos
+    }
+    photo_ids = [photos[2].id, photos[0].id, photos[1].id]
+
+    reordered_photos = reorder_listing_photos(
+        db_session,
+        listing.id,
+        owner.id,
+        photo_ids,
+    )
+
+    assert [photo.id for photo in reordered_photos] == photo_ids
+    assert [photo.position for photo in reordered_photos] == [0, 1, 2]
+    persisted_photos = db_session.scalars(
+        select(ListingPhoto)
+        .where(ListingPhoto.listing_id == listing.id)
+        .order_by(ListingPhoto.position)
+    ).all()
+    assert [photo.id for photo in persisted_photos] == photo_ids
+    for photo in persisted_photos:
+        storage_key, created_at = original_metadata[photo.id]
+        assert photo.storage_key == storage_key
+        assert photo.created_at == created_at
+
+
+def test_reorder_rejects_duplicate_photo_ids(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+
+    with pytest.raises(InvalidListingPhotoOrderError):
+        reorder_listing_photos(
+            db_session,
+            listing.id,
+            owner.id,
+            [photos[0].id, photos[0].id, photos[1].id],
+        )
+
+
+def test_reorder_rejects_missing_photo_ids(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+
+    with pytest.raises(InvalidListingPhotoOrderError):
+        reorder_listing_photos(
+            db_session,
+            listing.id,
+            owner.id,
+            [photos[0].id, photos[1].id],
+        )
+
+
+def test_reorder_rejects_photo_id_from_another_listing(db_session):
+    owner, listing = create_listing(db_session)
+    other_listing = Listing(
+        owner_id=owner.id,
+        property_type_id=listing.property_type_id,
+        area_id=listing.area_id,
+        monthly_rent=Decimal("1000.00"),
+        description="Second photo upload test listing.",
+        lifecycle_status="draft",
+        availability_status="available",
+    )
+    db_session.add(other_listing)
+    db_session.commit()
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+    foreign_photo = add_listing_photos(db_session, other_listing, storage, count=1)[0]
+
+    with pytest.raises(InvalidListingPhotoOrderError):
+        reorder_listing_photos(
+            db_session,
+            listing.id,
+            owner.id,
+            [photos[0].id, photos[1].id, foreign_photo.id],
+        )
+
+
+def test_reorder_unknown_listing_raises_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        reorder_listing_photos(
+            db_session,
+            uuid4(),
+            owner.id,
+            [photo.id for photo in photos],
+        )
+
+
+def test_reorder_listing_rejects_non_owner(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        reorder_listing_photos(
+            db_session,
+            listing.id,
+            uuid4(),
+            [photo.id for photo in photos],
+        )
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["approved_unpaid", "published", "expired", "archived"],
+)
+def test_reorder_rejects_disallowed_listing_lifecycle(
+    db_session,
+    lifecycle_status,
+):
+    owner, listing = create_listing(db_session, lifecycle_status=lifecycle_status)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+
+    with pytest.raises(ListingPhotoStateConflictError):
+        reorder_listing_photos(
+            db_session,
+            listing.id,
+            owner.id,
+            [photo.id for photo in photos],
+        )
+
+
+def test_reorder_database_failure_rolls_back_positions(db_session, monkeypatch):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=3)
+    original_positions = {photo.id: photo.position for photo in photos}
+    database_error = RuntimeError("database commit failed")
+    monkeypatch.setattr(db_session, "commit", Mock(side_effect=database_error))
+
+    with pytest.raises(RuntimeError) as exc_info:
+        reorder_listing_photos(
+            db_session,
+            listing.id,
+            owner.id,
+            [photos[2].id, photos[0].id, photos[1].id],
+        )
+
+    assert exc_info.value is database_error
+    persisted_photos = db_session.scalars(
+        select(ListingPhoto).where(ListingPhoto.listing_id == listing.id)
+    ).all()
+    assert {photo.id: photo.position for photo in persisted_photos} == (
+        original_positions
+    )
 
 
 def test_replace_photo_preserves_metadata_and_swaps_storage_object(db_session):

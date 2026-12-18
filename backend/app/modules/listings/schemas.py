@@ -73,6 +73,12 @@ class ListingPhotoResponse(BaseModel):
     created_at: datetime
 
 
+class ListingPhotoReorderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    photo_ids: list[UUID] = Field(min_length=1)
+
+
 class PublicCatalogueItem(BaseModel):
     id: UUID
     slug: str

@@ -28,12 +28,14 @@ from app.modules.listings.photo_validation import (
 from app.modules.listings.schemas import (
     ListingCreate,
     ListingLocale,
+    ListingPhotoReorderRequest,
     ListingPhotoResponse,
     ListingResponse,
     PublicListingResponse,
 )
 from app.modules.listings.service import (
     InvalidAreaError,
+    InvalidListingPhotoOrderError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
     ListingPhotoLimitExceededError,
@@ -46,6 +48,7 @@ from app.modules.listings.service import (
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
+    reorder_listing_photos,
     replace_listing_photo,
     upload_listing_photo,
 )
@@ -258,6 +261,40 @@ def upload_photo(
     except (ListingPhotoStateConflictError, ListingPhotoLimitExceededError) as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.patch(
+    "/{listing_id}/photos/reorder",
+    response_model=list[ListingPhotoResponse],
+)
+def reorder_photos(
+    listing_id: UUID,
+    reorder_request: ListingPhotoReorderRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        return reorder_listing_photos(
+            db,
+            listing_id,
+            current_user.id,
+            reorder_request.photo_ids,
+        )
+    except ListingPhotoNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from exc
+    except ListingPhotoStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except InvalidListingPhotoOrderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 

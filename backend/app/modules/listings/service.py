@@ -49,6 +49,10 @@ class ListingPhotoLimitExceededError(Exception):
     pass
 
 
+class InvalidListingPhotoOrderError(Exception):
+    pass
+
+
 def upload_listing_photo(
     db: Session,
     listing_id: UUID,
@@ -121,6 +125,67 @@ def upload_listing_photo(
                 )
 
         raise
+
+
+def reorder_listing_photos(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+    photo_ids: list[UUID],
+) -> list[ListingPhoto]:
+    try:
+        listing = db.scalar(
+            select(Listing)
+            .where(
+                Listing.id == listing_id,
+                Listing.owner_id == owner_id,
+            )
+            .with_for_update()
+        )
+
+        if listing is None:
+            raise ListingPhotoNotFoundError
+
+        if listing.lifecycle_status not in {"draft", "pending_review", "rejected"}:
+            raise ListingPhotoStateConflictError(
+                "Photos cannot be reordered for this listing status."
+            )
+
+        photos = db.scalars(
+            select(ListingPhoto).where(ListingPhoto.listing_id == listing.id)
+        ).all()
+        existing_photo_ids = {photo.id for photo in photos}
+
+        if len(set(photo_ids)) != len(photo_ids):
+            raise InvalidListingPhotoOrderError(
+                "Photo order must not contain duplicate IDs."
+            )
+
+        if set(photo_ids) != existing_photo_ids:
+            raise InvalidListingPhotoOrderError(
+                "Photo order must include every photo belonging to the listing."
+            )
+
+        photos_by_id = {photo.id: photo for photo in photos}
+        max_position = max((photo.position for photo in photos), default=-1)
+        reordered_photos = [photos_by_id[photo_id] for photo_id in photo_ids]
+
+        for offset, photo in enumerate(reordered_photos, start=1):
+            photo.position = max_position + offset
+        db.flush()
+
+        for position, photo in enumerate(reordered_photos):
+            photo.position = position
+        db.flush()
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Failed to roll back photo reordering transaction.")
+        raise
+
+    return reordered_photos
 
 
 def replace_listing_photo(
