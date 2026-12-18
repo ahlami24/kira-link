@@ -32,6 +32,7 @@ from app.modules.listings.schemas import (
     ListingLocale,
     ListingPhotoReorderRequest,
     ListingPhotoResponse,
+    ListingRejectionRequest,
     ListingResponse,
     PublicListingResponse,
 )
@@ -39,20 +40,26 @@ from app.modules.listings.service import (
     InsufficientListingPhotosError,
     InvalidAreaError,
     InvalidListingPhotoOrderError,
+    InvalidListingReviewReasonError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
+    ListingNotFoundError,
     ListingPhotoLimitExceededError,
     ListingPhotoNotFoundError,
     ListingPhotoStateConflictError,
+    ListingReviewStateConflictError,
     ListingSubmissionStateConflictError,
     MissingTranslationError,
+    approve_listing,
     create_listing,
     delete_listing_photo,
     get_listing_photo,
+    get_owner_listings,
     get_pending_review_listings,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
+    reject_listing,
     reorder_listing_photos,
     replace_listing_photo,
     submit_listing_for_review,
@@ -99,6 +106,63 @@ def list_pending_review_listings(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Pending listing data is temporarily unavailable.",
+        ) from exc
+
+
+@router.post(
+    "/admin/{listing_id}/approve",
+    response_model=ListingResponse,
+)
+def approve_listing_endpoint(
+    listing_id: UUID,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(get_current_admin),
+):
+    try:
+        return approve_listing(db, listing_id, current_admin.id)
+    except ListingNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from exc
+    except ListingReviewStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/admin/{listing_id}/reject",
+    response_model=ListingResponse,
+)
+def reject_listing_endpoint(
+    listing_id: UUID,
+    rejection: ListingRejectionRequest,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(get_current_admin),
+):
+    try:
+        return reject_listing(
+            db,
+            listing_id,
+            current_admin.id,
+            rejection.reason,
+        )
+    except ListingNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from exc
+    except ListingReviewStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except InvalidListingReviewReasonError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
         ) from exc
 
 
@@ -173,6 +237,17 @@ def browse_recently_rented_listings(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Public listing data is temporarily unavailable.",
         ) from exc
+
+
+@router.get(
+    "/mine",
+    response_model=list[ListingResponse],
+)
+def list_my_listings(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return get_owner_listings(db, current_user.id)
 
 
 @router.get(

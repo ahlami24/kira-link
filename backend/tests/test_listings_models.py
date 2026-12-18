@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.catalogue.models import PropertyCategory, PropertyType
-from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.models import Listing, ListingPhoto, ListingReview
 from app.modules.locations.models import Area, Neighborhood, Town
 from app.modules.users.models import User
 
@@ -357,3 +357,73 @@ def test_listing_accepts_multiple_ordered_photos(db_session):
 
     assert len(photos) == 3
     assert [photo.position for photo in photos] == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [("approved", None), ("rejected", "Needs clearer photos.")],
+)
+def test_listing_review_accepts_valid_decisions(db_session, decision, reason):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    review = ListingReview(
+        listing_id=listing.id,
+        admin_id=user.id,
+        decision=decision,
+        reason=reason,
+    )
+    db_session.add(review)
+    db_session.commit()
+
+    assert review.id is not None
+    assert review.listing_id == listing.id
+    assert review.admin_id == user.id
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [
+        ("invalid", None),
+        ("approved", "unexpected reason"),
+        ("rejected", None),
+        ("rejected", "   "),
+        ("rejected", "x" * 1001),
+    ],
+)
+def test_listing_review_rejects_invalid_decisions_or_reasons(
+    db_session,
+    decision,
+    reason,
+):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    db_session.add(
+        ListingReview(
+            listing_id=listing.id,
+            admin_id=user.id,
+            decision=decision,
+            reason=reason,
+        )
+    )
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()

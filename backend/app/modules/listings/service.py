@@ -1,5 +1,6 @@
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, func, or_, select
@@ -7,12 +8,13 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
 from app.modules.catalogue.models import PropertyCategory, PropertyType
-from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.models import Listing, ListingPhoto, ListingReview
 from app.modules.listings.photo_validation import get_photo_media_type
 from app.modules.listings.schemas import (
     AdminListingResponse,
     ListingCreate,
     ListingLocale,
+    ListingResponse,
     PublicListingResponse,
 )
 from app.modules.locations.models import Area, Neighborhood, Town
@@ -59,6 +61,18 @@ class ListingSubmissionStateConflictError(Exception):
 
 
 class InsufficientListingPhotosError(Exception):
+    pass
+
+
+class ListingNotFoundError(Exception):
+    pass
+
+
+class ListingReviewStateConflictError(Exception):
+    pass
+
+
+class InvalidListingReviewReasonError(Exception):
     pass
 
 
@@ -496,6 +510,18 @@ def submit_listing_for_review(
                 "Only draft or rejected listings can be submitted for review."
             )
 
+        latest_review = None
+        if listing.lifecycle_status == "rejected":
+            latest_review = db.scalar(
+                select(ListingReview)
+                .where(ListingReview.listing_id == listing.id)
+                .order_by(
+                    ListingReview.created_at.desc(),
+                    ListingReview.id.desc(),
+                )
+                .limit(1)
+            )
+
         photo_count = db.scalar(
             select(func.count())
             .select_from(ListingPhoto)
@@ -513,6 +539,12 @@ def submit_listing_for_review(
         listing.lifecycle_status = "pending_review"
         db.commit()
         db.refresh(listing)
+        listing.latest_review_decision = (
+            latest_review.decision if latest_review is not None else None
+        )
+        listing.rejection_reason = (
+            latest_review.reason if latest_review is not None else None
+        )
     except Exception:
         try:
             db.rollback()
@@ -521,6 +553,90 @@ def submit_listing_for_review(
         raise
 
     return listing
+
+
+def _record_listing_review(
+    db: Session,
+    listing_id: UUID,
+    admin_id: UUID,
+    decision: Literal["approved", "rejected"],
+    reason: str | None,
+) -> Listing:
+    try:
+        listing = db.scalar(
+            select(Listing).where(Listing.id == listing_id).with_for_update()
+        )
+
+        if listing is None:
+            raise ListingNotFoundError
+
+        if listing.lifecycle_status != "pending_review":
+            raise ListingReviewStateConflictError(
+                "Only listings pending review can be approved or rejected."
+            )
+
+        if decision == "rejected":
+            reason = reason.strip() if reason is not None else ""
+            if not reason or len(reason) > 1000:
+                raise InvalidListingReviewReasonError(
+                    "A rejection reason between 1 and 1000 characters is required."
+                )
+            next_status = "rejected"
+        else:
+            reason = None
+            next_status = "approved_unpaid"
+
+        listing.lifecycle_status = next_status
+        db.add(
+            ListingReview(
+                listing_id=listing.id,
+                admin_id=admin_id,
+                decision=decision,
+                reason=reason,
+            )
+        )
+        db.flush()
+        db.commit()
+        db.refresh(listing)
+        listing.latest_review_decision = decision
+        listing.rejection_reason = reason
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Failed to roll back listing review transaction.")
+        raise
+
+    return listing
+
+
+def approve_listing(
+    db: Session,
+    listing_id: UUID,
+    admin_id: UUID,
+) -> Listing:
+    return _record_listing_review(
+        db,
+        listing_id,
+        admin_id,
+        decision="approved",
+        reason=None,
+    )
+
+
+def reject_listing(
+    db: Session,
+    listing_id: UUID,
+    admin_id: UUID,
+    reason: str,
+) -> Listing:
+    return _record_listing_review(
+        db,
+        listing_id,
+        admin_id,
+        decision="rejected",
+        reason=reason,
+    )
 
 
 def _public_listing_statement():
@@ -819,3 +935,55 @@ def get_pending_review_listings(
         )
         for row in rows
     ]
+
+
+def get_owner_listings(
+    db: Session,
+    owner_id: UUID,
+) -> list[ListingResponse]:
+    latest_reviews = (
+        select(
+            ListingReview.listing_id.label("listing_id"),
+            ListingReview.decision.label("decision"),
+            ListingReview.reason.label("reason"),
+            func.row_number()
+            .over(
+                partition_by=ListingReview.listing_id,
+                order_by=(
+                    ListingReview.created_at.desc(),
+                    ListingReview.id.desc(),
+                ),
+            )
+            .label("review_rank"),
+        )
+        .where(
+            ListingReview.listing_id.in_(
+                select(Listing.id).where(Listing.owner_id == owner_id)
+            )
+        )
+        .subquery()
+    )
+    statement = (
+        select(
+            Listing,
+            latest_reviews.c.decision,
+            latest_reviews.c.reason,
+        )
+        .outerjoin(
+            latest_reviews,
+            and_(
+                latest_reviews.c.listing_id == Listing.id,
+                latest_reviews.c.review_rank == 1,
+            ),
+        )
+        .where(Listing.owner_id == owner_id)
+        .order_by(Listing.created_at.desc(), Listing.id.desc())
+    )
+
+    listings = []
+    for listing, review_decision, rejection_reason in db.execute(statement).all():
+        listing.latest_review_decision = review_decision
+        listing.rejection_reason = rejection_reason
+        listings.append(ListingResponse.model_validate(listing))
+
+    return listings

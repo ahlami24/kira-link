@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -47,6 +47,24 @@ class ListingCreate(BaseModel):
         return value or None
 
 
+class ListingRejectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def normalize_reason(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+
+        value = value.strip()
+        if not value:
+            raise ValueError("Rejection reason cannot be blank.")
+
+        return value
+
+
 class ListingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -62,6 +80,8 @@ class ListingResponse(BaseModel):
     availability_status: str
     created_at: datetime
     updated_at: datetime
+    latest_review_decision: Literal["approved", "rejected"] | None = None
+    rejection_reason: str | None = None
 
 
 class ListingPhotoResponse(BaseModel):

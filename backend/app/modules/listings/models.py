@@ -197,3 +197,66 @@ class ListingPhoto(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class ListingReview(Base):
+    __tablename__ = "listing_reviews"
+
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('approved', 'rejected')",
+            name="ck_listing_reviews_valid_decision",
+        ),
+        CheckConstraint(
+            """
+            (decision = 'approved' AND reason IS NULL)
+            OR (
+                decision = 'rejected'
+                AND reason IS NOT NULL
+                AND length(trim(reason)) > 0
+                AND length(reason) <= 1000
+            )
+            """,
+            name="ck_listing_reviews_reason_matches_decision",
+        ),
+        Index(
+            "ix_listing_reviews_listing_created_at",
+            "listing_id",
+            "created_at",
+        ),
+        Index("ix_listing_reviews_admin_id", "admin_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    listing_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("listings.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    admin_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    decision: Mapped[str] = mapped_column(
+        String(10),
+        nullable=False,
+    )
+
+    reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )

@@ -4,7 +4,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from app.modules.listings.schemas import ListingCreate
+from app.modules.listings.schemas import ListingCreate, ListingRejectionRequest
 
 
 def valid_listing_data():
@@ -96,3 +96,25 @@ def test_listing_create_normalizes_description():
     listing = ListingCreate(**data)
 
     assert listing.description == "Spacious apartment."
+
+
+def test_listing_rejection_request_strips_reason():
+    request = ListingRejectionRequest(reason="  Add clearer photos.  ")
+
+    assert request.reason == "Add clearer photos."
+
+
+@pytest.mark.parametrize("reason", ["", "   ", "\t\n"])
+def test_listing_rejection_request_rejects_blank_reason(reason):
+    with pytest.raises(ValidationError):
+        ListingRejectionRequest(reason=reason)
+
+
+def test_listing_rejection_request_enforces_maximum_reason_length():
+    with pytest.raises(ValidationError):
+        ListingRejectionRequest(reason="r" * 1001)
+
+
+def test_listing_rejection_request_forbids_unexpected_fields():
+    with pytest.raises(ValidationError):
+        ListingRejectionRequest(reason="Add clearer photos.", extra="value")

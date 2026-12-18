@@ -4,7 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select
 
 from app.core.config import settings
 from app.modules.catalogue.models import (
@@ -13,21 +13,27 @@ from app.modules.catalogue.models import (
     PropertyType,
     PropertyTypeTranslation,
 )
-from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.models import Listing, ListingPhoto, ListingReview
 from app.modules.listings.schemas import ListingCreate
 from app.modules.listings.service import (
     InsufficientListingPhotosError,
     InvalidAreaError,
+    InvalidListingReviewReasonError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
+    ListingNotFoundError,
     ListingPhotoNotFoundError,
+    ListingReviewStateConflictError,
     ListingSubmissionStateConflictError,
     MissingTranslationError,
+    approve_listing,
     create_listing,
+    get_owner_listings,
     get_pending_review_listings,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
+    reject_listing,
     resolve_translation,
     submit_listing_for_review,
 )
@@ -123,6 +129,18 @@ def add_listing_photos(db_session, listing, count, insertion_order=None):
     db_session.add_all(photos)
     db_session.flush()
     return photos
+
+
+def create_review_admin(db_session):
+    admin = User(
+        full_name="Review Admin",
+        phone_number="+251911000099",
+        password_hash="test-password-hash",
+        is_admin=True,
+    )
+    db_session.add(admin)
+    db_session.commit()
+    return admin
 
 
 def test_create_listing_successfully(db_session):
@@ -239,6 +257,220 @@ def test_submit_listing_hides_unknown_and_other_owner_listings(db_session):
 
     with pytest.raises(ListingPhotoNotFoundError):
         submit_listing_for_review(db_session, listing.id, uuid.uuid4())
+
+
+def test_approve_listing_records_review_without_publishing(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+    admin = create_review_admin(db_session)
+
+    approved = approve_listing(db_session, listing.id, admin.id)
+    review = db_session.scalar(
+        select(ListingReview).where(ListingReview.listing_id == listing.id)
+    )
+
+    assert approved.lifecycle_status == "approved_unpaid"
+    assert approved.expires_at is None
+    assert approved.latest_review_decision == "approved"
+    assert approved.rejection_reason is None
+    assert review is not None
+    assert review.admin_id == admin.id
+    assert review.decision == "approved"
+    assert review.reason is None
+
+
+def test_reject_listing_normalizes_and_records_reason(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+    admin = create_review_admin(db_session)
+
+    rejected = reject_listing(
+        db_session,
+        listing.id,
+        admin.id,
+        "  Add clearer photos.  ",
+    )
+    review = db_session.scalar(
+        select(ListingReview).where(ListingReview.listing_id == listing.id)
+    )
+
+    assert rejected.lifecycle_status == "rejected"
+    assert rejected.latest_review_decision == "rejected"
+    assert rejected.rejection_reason == "Add clearer photos."
+    assert review is not None
+    assert review.admin_id == admin.id
+    assert review.decision == "rejected"
+    assert review.reason == "Add clearer photos."
+
+
+def test_reject_listing_rejects_blank_reason(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+    admin = create_review_admin(db_session)
+
+    with pytest.raises(InvalidListingReviewReasonError):
+        reject_listing(db_session, listing.id, admin.id, "   ")
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "pending_review"
+    assert db_session.scalars(select(ListingReview)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("decision", "lifecycle_status"),
+    [
+        (decision, lifecycle_status)
+        for decision in ("approve", "reject")
+        for lifecycle_status in (
+            "draft",
+            "rejected",
+            "approved_unpaid",
+            "published",
+            "expired",
+            "archived",
+        )
+    ],
+)
+def test_listing_review_rejects_non_pending_states(
+    db_session,
+    decision,
+    lifecycle_status,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = lifecycle_status
+    db_session.commit()
+
+    with pytest.raises(ListingReviewStateConflictError):
+        if decision == "approve":
+            approve_listing(db_session, listing.id, uuid.uuid4())
+        else:
+            reject_listing(
+                db_session,
+                listing.id,
+                uuid.uuid4(),
+                "Please correct the listing.",
+            )
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == lifecycle_status
+    assert db_session.scalars(select(ListingReview)).all() == []
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_listing_review_returns_not_found_for_unknown_listing(db_session, decision):
+    with pytest.raises(ListingNotFoundError):
+        if decision == "approve":
+            approve_listing(db_session, uuid.uuid4(), uuid.uuid4())
+        else:
+            reject_listing(
+                db_session,
+                uuid.uuid4(),
+                uuid.uuid4(),
+                "Please correct the listing.",
+            )
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_listing_review_rolls_back_on_commit_failure(
+    db_session,
+    monkeypatch,
+    decision,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+    admin = create_review_admin(db_session)
+
+    def fail_commit():
+        raise RuntimeError("database commit failed")
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+
+    with pytest.raises(RuntimeError, match="database commit failed"):
+        if decision == "approve":
+            approve_listing(db_session, listing.id, admin.id)
+        else:
+            reject_listing(
+                db_session,
+                listing.id,
+                admin.id,
+                "Please correct the listing.",
+            )
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "pending_review"
+    assert db_session.scalars(select(ListingReview)).all() == []
+
+
+def test_review_history_is_preserved_across_resubmission_and_approval(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+    admin = create_review_admin(db_session)
+
+    reject_listing(db_session, listing.id, admin.id, "  Update the photos.  ")
+    rejection = db_session.scalar(
+        select(ListingReview).where(
+            ListingReview.listing_id == listing.id,
+            ListingReview.decision == "rejected",
+        )
+    )
+    assert rejection is not None
+    rejection_id = rejection.id
+    original_reason = rejection.reason
+    original_created_at = rejection.created_at
+
+    resubmitted = submit_listing_for_review(db_session, listing.id, owner.id)
+    assert resubmitted.latest_review_decision == "rejected"
+    assert resubmitted.rejection_reason == "Update the photos."
+
+    approved = approve_listing(db_session, listing.id, admin.id)
+    reviews = db_session.scalars(
+        select(ListingReview).where(ListingReview.listing_id == listing.id)
+    ).all()
+    preserved_rejection = db_session.get(ListingReview, rejection_id)
+
+    assert len(reviews) == 2
+    assert approved.lifecycle_status == "approved_unpaid"
+    assert approved.latest_review_decision == "approved"
+    assert preserved_rejection is not None
+    assert preserved_rejection.reason == original_reason == "Update the photos."
+    assert preserved_rejection.created_at == original_created_at
+    assert {review.decision for review in reviews} == {"approved", "rejected"}
 
 
 def test_create_listing_with_optional_fields(db_session):
@@ -633,6 +865,105 @@ def test_get_pending_review_listings_includes_review_data_and_batches_photos(
 
 def test_get_pending_review_listings_returns_empty_queue(db_session):
     assert get_pending_review_listings(db_session, "om") == []
+
+
+def test_get_owner_listings_orders_results_and_uses_latest_review_once(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    newest_listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    reviewed_listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    other_owner = User(
+        full_name="Other Listing Owner",
+        phone_number="+251911000098",
+        password_hash="test-password-hash",
+    )
+    db_session.add(other_owner)
+    db_session.commit()
+    other_listing = create_listing(
+        db_session,
+        other_owner.id,
+        create_listing_data(property_type, area),
+    )
+    tied_listing_created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    newest_listing.id = uuid.UUID("00000000-0000-0000-0000-000000000002")
+    reviewed_listing.id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    newest_listing.created_at = tied_listing_created_at
+    reviewed_listing.created_at = tied_listing_created_at
+    other_listing.created_at = tied_listing_created_at
+    db_session.flush()
+
+    older_created_at = datetime(2025, 1, 1, tzinfo=UTC)
+    tied_review_time = datetime(2026, 2, 1, tzinfo=UTC)
+    db_session.add_all(
+        [
+            ListingReview(
+                id=uuid.UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+                listing_id=reviewed_listing.id,
+                admin_id=owner.id,
+                decision="rejected",
+                reason="Older rejection.",
+                created_at=older_created_at,
+            ),
+            ListingReview(
+                id=uuid.UUID("00000000-0000-0000-0000-000000000002"),
+                listing_id=reviewed_listing.id,
+                admin_id=owner.id,
+                decision="approved",
+                reason=None,
+                created_at=tied_review_time,
+            ),
+            ListingReview(
+                id=uuid.UUID("00000000-0000-0000-0000-000000000003"),
+                listing_id=reviewed_listing.id,
+                admin_id=owner.id,
+                decision="rejected",
+                reason="Latest rejection.",
+                created_at=tied_review_time,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    review_queries = []
+
+    def capture_review_query(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        lowered_statement = statement.lower()
+        if lowered_statement.lstrip().startswith("select") and (
+            "listing_reviews" in lowered_statement
+        ):
+            review_queries.append(statement)
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", capture_review_query)
+    try:
+        results = get_owner_listings(db_session, owner.id)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_review_query)
+
+    assert [listing.id for listing in results] == [
+        newest_listing.id,
+        reviewed_listing.id,
+    ]
+    assert results[0].latest_review_decision is None
+    assert results[0].rejection_reason is None
+    assert results[1].latest_review_decision == "rejected"
+    assert results[1].rejection_reason == "Latest rejection."
+    assert len(review_queries) == 1
+    assert other_listing.id not in {listing.id for listing in results}
 
 
 def test_get_public_listings_excludes_unavailable_listings(db_session):

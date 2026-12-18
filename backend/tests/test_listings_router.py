@@ -16,7 +16,12 @@ from app.modules.catalogue.models import (
     PropertyType,
     PropertyTypeTranslation,
 )
-from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.models import Listing, ListingPhoto, ListingReview
+from app.modules.listings.service import (
+    approve_listing,
+    reject_listing,
+    submit_listing_for_review,
+)
 from app.modules.locations.models import (
     Area,
     AreaTranslation,
@@ -64,6 +69,34 @@ def register_and_login(client, db_session):
     user = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
 
     return user, {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+def create_admin_headers(db_session):
+    admin = User(
+        full_name="Listing Admin",
+        phone_number="+251911000099",
+        password_hash="test-password-hash",
+        is_admin=True,
+    )
+    db_session.add(admin)
+    db_session.commit()
+    headers = {
+        "Authorization": f"Bearer {create_access_token(str(admin.id))}",
+    }
+    return admin, headers
+
+
+def admin_decision_request(
+    client,
+    listing_id,
+    decision,
+    headers,
+    reason=None,
+):
+    path = f"/listings/admin/{listing_id}/{decision}"
+    if decision == "reject":
+        return client.post(path, headers=headers, json={"reason": reason})
+    return client.post(path, headers=headers)
 
 
 def create_listing_dependencies(
@@ -690,6 +723,8 @@ def test_public_listing_details_are_available_anonymously(
     assert "phone_number" not in data
     assert "password_hash" not in data
     assert "storage_key" not in data
+    assert "latest_review_decision" not in data
+    assert "rejection_reason" not in data
 
 
 def test_public_listing_without_photos_returns_empty_list(client, db_session):
@@ -825,6 +860,306 @@ def test_pending_review_queue_returns_empty_list(client, db_session):
 
     assert response.status_code == 200
     assert response.json() == []
+
+
+def test_admin_can_approve_and_reject_pending_listings(client, db_session):
+    owner, _ = register_and_login(client, db_session)
+    admin, headers = create_admin_headers(db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    approval_listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        lifecycle_status="pending_review",
+    )
+    rejection_listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        lifecycle_status="pending_review",
+    )
+
+    approval_response = admin_decision_request(
+        client,
+        approval_listing.id,
+        "approve",
+        headers,
+    )
+    rejection_response = admin_decision_request(
+        client,
+        rejection_listing.id,
+        "reject",
+        headers,
+        reason="  Add clearer photos.  ",
+    )
+
+    assert approval_response.status_code == 200
+    assert approval_response.json()["lifecycle_status"] == "approved_unpaid"
+    assert approval_response.json()["latest_review_decision"] == "approved"
+    assert approval_response.json()["rejection_reason"] is None
+    db_session.refresh(approval_listing)
+    assert approval_listing.expires_at is None
+
+    assert rejection_response.status_code == 200
+    assert rejection_response.json()["lifecycle_status"] == "rejected"
+    assert rejection_response.json()["latest_review_decision"] == "rejected"
+    assert rejection_response.json()["rejection_reason"] == "Add clearer photos."
+
+    approval_review = db_session.scalar(
+        select(ListingReview).where(ListingReview.listing_id == approval_listing.id)
+    )
+    rejection_review = db_session.scalar(
+        select(ListingReview).where(ListingReview.listing_id == rejection_listing.id)
+    )
+    assert approval_review is not None
+    assert approval_review.admin_id == admin.id
+    assert approval_review.decision == "approved"
+    assert approval_review.reason is None
+    assert rejection_review is not None
+    assert rejection_review.admin_id == admin.id
+    assert rejection_review.decision == "rejected"
+    assert rejection_review.reason == "Add clearer photos."
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [("approve", None), ("reject", "Please correct the listing.")],
+)
+def test_listing_review_endpoints_require_authentication(
+    client,
+    decision,
+    reason,
+):
+    response = admin_decision_request(
+        client,
+        uuid4(),
+        decision,
+        headers=None,
+        reason=reason,
+    )
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [("approve", None), ("reject", "Please correct the listing.")],
+)
+def test_non_admin_cannot_review_listings(
+    client,
+    db_session,
+    decision,
+    reason,
+):
+    _, headers = register_and_login(client, db_session)
+
+    response = admin_decision_request(
+        client,
+        uuid4(),
+        decision,
+        headers,
+        reason=reason,
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [("approve", None), ("reject", "Please correct the listing.")],
+)
+def test_review_endpoints_return_404_for_missing_listing(
+    client,
+    db_session,
+    decision,
+    reason,
+):
+    _, headers = create_admin_headers(db_session)
+
+    response = admin_decision_request(
+        client,
+        uuid4(),
+        decision,
+        headers,
+        reason=reason,
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Listing not found."
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_review_endpoints_reject_non_pending_listing(
+    client,
+    db_session,
+    decision,
+):
+    owner, _ = register_and_login(client, db_session)
+    _, headers = create_admin_headers(db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        lifecycle_status="draft",
+    )
+    db_session.commit()
+
+    response = admin_decision_request(
+        client,
+        listing.id,
+        decision,
+        headers,
+        reason="Please correct the listing.",
+    )
+
+    assert response.status_code == 409
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
+def test_rejection_endpoint_rejects_whitespace_reason(client, db_session):
+    owner, _ = register_and_login(client, db_session)
+    _, headers = create_admin_headers(db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        lifecycle_status="pending_review",
+    )
+
+    response = admin_decision_request(
+        client,
+        listing.id,
+        "reject",
+        headers,
+        reason="  \t ",
+    )
+
+    assert response.status_code == 422
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "pending_review"
+    assert db_session.scalars(select(ListingReview)).all() == []
+
+
+def test_owner_can_list_all_own_lifecycle_states_only(client, db_session):
+    owner, headers = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    lifecycle_statuses = [
+        "draft",
+        "pending_review",
+        "rejected",
+        "approved_unpaid",
+        "published",
+        "expired",
+        "archived",
+    ]
+    owner_listings = [
+        create_public_listing(
+            db_session,
+            owner,
+            property_type,
+            area,
+            lifecycle_status=lifecycle_status,
+        )
+        for lifecycle_status in lifecycle_statuses
+    ]
+    other_owner = User(
+        full_name="Another Owner",
+        phone_number="+251911000098",
+        password_hash="test-password-hash",
+    )
+    db_session.add(other_owner)
+    db_session.flush()
+    other_listing = create_public_listing(
+        db_session,
+        other_owner,
+        property_type,
+        area,
+        lifecycle_status="draft",
+    )
+    db_session.commit()
+
+    response = client.get("/listings/mine", headers=headers)
+
+    assert response.status_code == 200
+    results = response.json()
+    assert {item["id"] for item in results} == {
+        str(listing.id) for listing in owner_listings
+    }
+    assert other_listing.id not in {UUID(item["id"]) for item in results}
+    assert {item["lifecycle_status"] for item in results} == set(lifecycle_statuses)
+    assert all(item["latest_review_decision"] is None for item in results)
+    assert all(item["rejection_reason"] is None for item in results)
+
+
+def test_owner_listings_show_latest_rejection_then_later_approval(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+    admin, _ = create_admin_headers(db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        lifecycle_status="pending_review",
+    )
+    add_listing_photos(
+        db_session,
+        listing,
+        settings.MIN_PHOTOS_PER_LISTING,
+    )
+    db_session.commit()
+
+    reject_listing(db_session, listing.id, admin.id, "  Update the photos.  ")
+    rejection = db_session.scalar(
+        select(ListingReview).where(
+            ListingReview.listing_id == listing.id,
+            ListingReview.decision == "rejected",
+        )
+    )
+    assert rejection is not None
+    rejection.created_at = datetime(2025, 1, 1, tzinfo=UTC)
+    db_session.commit()
+
+    rejected_response = client.get("/listings/mine", headers=owner_headers)
+    assert rejected_response.status_code == 200
+    rejected_listing = rejected_response.json()[0]
+    assert rejected_listing["latest_review_decision"] == "rejected"
+    assert rejected_listing["rejection_reason"] == "Update the photos."
+
+    submit_listing_for_review(db_session, listing.id, owner.id)
+    approve_listing(db_session, listing.id, admin.id)
+
+    approved_response = client.get("/listings/mine", headers=owner_headers)
+    assert approved_response.status_code == 200
+    approved_listing = approved_response.json()[0]
+    assert approved_listing["lifecycle_status"] == "approved_unpaid"
+    assert approved_listing["latest_review_decision"] == "approved"
+    assert approved_listing["rejection_reason"] is None
+
+
+def test_owner_with_no_listings_receives_empty_list(client, db_session):
+    _, headers = register_and_login(client, db_session)
+
+    response = client.get("/listings/mine", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_owner_listings_endpoint_requires_authentication(client):
+    response = client.get("/listings/mine")
+
+    assert response.status_code == 401
 
 
 def test_public_listing_details_return_404_for_non_public_listing(
