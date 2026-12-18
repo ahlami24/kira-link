@@ -21,6 +21,7 @@ from app.modules.listings.service import (
     ListingPhotoStateConflictError,
     delete_listing_photo,
     get_listing_photo,
+    replace_listing_photo,
     upload_listing_photo,
 )
 from app.modules.locations.models import Area, Neighborhood, Town
@@ -316,6 +317,317 @@ def test_cleanup_failure_is_logged_without_hiding_database_failure(
     assert storage_key in caplog.text
     assert "Failed to clean up uploaded photo" in caplog.text
     assert "database persistence failed" in caplog.text
+
+
+def test_replace_photo_preserves_metadata_and_swaps_storage_object(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(db_session, listing, storage, count=2)
+    photo = photos[1]
+    old_storage_key = photo.storage_key
+    old_content = storage.saved[old_storage_key]
+    new_content = b"replacement image content"
+
+    replaced_photo = replace_listing_photo(
+        db_session,
+        listing.id,
+        owner.id,
+        photo.id,
+        new_content,
+        storage,
+    )
+
+    persisted_photo = db_session.get(ListingPhoto, photo.id)
+    assert replaced_photo.id == photo.id
+    assert replaced_photo.position == photo.position == 1
+    assert persisted_photo is not None
+    assert persisted_photo.id == photo.id
+    assert persisted_photo.position == 1
+    assert persisted_photo.storage_key != old_storage_key
+    assert persisted_photo.storage_key in storage.saved
+    assert storage.saved[persisted_photo.storage_key] == new_content
+    assert old_storage_key not in storage.saved
+    assert storage.deleted == [old_storage_key]
+    assert old_content == b"photo"
+
+
+def test_replace_photo_works_at_maximum_photo_count(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photos = add_listing_photos(
+        db_session,
+        listing,
+        storage,
+        count=settings.MAX_PHOTOS_PER_LISTING,
+    )
+
+    replaced_photo = replace_listing_photo(
+        db_session,
+        listing.id,
+        owner.id,
+        photos[0].id,
+        b"replacement content",
+        storage,
+    )
+
+    assert replaced_photo.id == photos[0].id
+    assert db_session.scalar(select(func.count()).select_from(ListingPhoto)) == (
+        settings.MAX_PHOTOS_PER_LISTING
+    )
+
+
+def test_replace_unknown_listing_raises_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        replace_listing_photo(
+            db_session,
+            uuid4(),
+            owner.id,
+            photo.id,
+            b"replacement content",
+            storage,
+        )
+
+    assert storage.deleted == []
+    assert db_session.get(ListingPhoto, photo.id).storage_key == photo.storage_key
+
+
+def test_replace_photo_rejects_non_owner(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        replace_listing_photo(
+            db_session,
+            listing.id,
+            uuid4(),
+            photo.id,
+            b"replacement content",
+            storage,
+        )
+
+    assert storage.deleted == []
+    assert db_session.get(ListingPhoto, photo.id).storage_key == photo.storage_key
+
+
+def test_replace_unknown_photo_raises_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        replace_listing_photo(
+            db_session,
+            listing.id,
+            owner.id,
+            uuid4(),
+            b"replacement content",
+            storage,
+        )
+
+    assert storage.deleted == []
+
+
+def test_replace_photo_from_another_listing_raises_not_found(db_session):
+    owner, listing = create_listing(db_session)
+    other_listing = Listing(
+        owner_id=owner.id,
+        property_type_id=listing.property_type_id,
+        area_id=listing.area_id,
+        monthly_rent=Decimal("1000.00"),
+        description="Second photo upload test listing.",
+        lifecycle_status="draft",
+        availability_status="available",
+    )
+    db_session.add(other_listing)
+    db_session.commit()
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, other_listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoNotFoundError):
+        replace_listing_photo(
+            db_session,
+            listing.id,
+            owner.id,
+            photo.id,
+            b"replacement content",
+            storage,
+        )
+
+    assert storage.deleted == []
+    assert db_session.get(ListingPhoto, photo.id).storage_key == photo.storage_key
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["approved_unpaid", "published", "expired", "archived"],
+)
+def test_replace_rejects_disallowed_listing_lifecycle(
+    db_session,
+    lifecycle_status,
+):
+    owner, listing = create_listing(db_session, lifecycle_status=lifecycle_status)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+
+    with pytest.raises(ListingPhotoStateConflictError):
+        replace_listing_photo(
+            db_session,
+            listing.id,
+            owner.id,
+            photo.id,
+            b"replacement content",
+            storage,
+        )
+
+    assert storage.deleted == []
+    assert db_session.get(ListingPhoto, photo.id).storage_key == photo.storage_key
+
+
+def test_replace_storage_save_failure_preserves_existing_photo(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    old_storage_key = photo.storage_key
+    storage_error = RuntimeError("storage unavailable")
+    storage.save_error = storage_error
+
+    with pytest.raises(RuntimeError) as exc_info:
+        replace_listing_photo(
+            db_session,
+            listing.id,
+            owner.id,
+            photo.id,
+            b"replacement content",
+            storage,
+        )
+
+    assert exc_info.value is storage_error
+    assert db_session.get(ListingPhoto, photo.id).storage_key == old_storage_key
+    assert storage.saved[old_storage_key] == b"photo"
+    assert len(storage.deleted) == 1
+    assert storage.deleted[0] != old_storage_key
+    assert storage.deleted[0] not in storage.saved
+
+
+def test_replace_save_failure_after_write_cleans_new_object(db_session):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    old_storage_key = photo.storage_key
+    storage_error = RuntimeError("storage save timed out")
+    storage.save_error_after_write = storage_error
+
+    with pytest.raises(RuntimeError) as exc_info:
+        replace_listing_photo(
+            db_session,
+            listing.id,
+            owner.id,
+            photo.id,
+            b"replacement content",
+            storage,
+        )
+
+    assert exc_info.value is storage_error
+    assert db_session.get(ListingPhoto, photo.id).storage_key == old_storage_key
+    assert storage.saved == {old_storage_key: b"photo"}
+    assert len(storage.deleted) == 1
+    assert storage.deleted[0] != old_storage_key
+
+
+def test_replace_database_failure_rolls_back_and_cleans_new_object(
+    db_session,
+    monkeypatch,
+):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    old_storage_key = photo.storage_key
+    database_error = RuntimeError("database commit failed")
+    monkeypatch.setattr(db_session, "commit", Mock(side_effect=database_error))
+
+    with pytest.raises(RuntimeError) as exc_info:
+        replace_listing_photo(
+            db_session,
+            listing.id,
+            owner.id,
+            photo.id,
+            b"replacement content",
+            storage,
+        )
+
+    assert exc_info.value is database_error
+    assert db_session.get(ListingPhoto, photo.id).storage_key == old_storage_key
+    assert storage.saved == {old_storage_key: b"photo"}
+    assert len(storage.deleted) == 1
+    assert storage.deleted[0] != old_storage_key
+
+
+def test_replace_rollback_failure_does_not_hide_database_failure_or_skip_cleanup(
+    db_session,
+    monkeypatch,
+    caplog,
+):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    old_storage_key = photo.storage_key
+    database_error = RuntimeError("database commit failed")
+    rollback_error = RuntimeError("database rollback failed")
+    monkeypatch.setattr(db_session, "commit", Mock(side_effect=database_error))
+    monkeypatch.setattr(db_session, "rollback", Mock(side_effect=rollback_error))
+
+    with caplog.at_level(logging.ERROR, logger="app.modules.listings.service"):
+        with pytest.raises(RuntimeError) as exc_info:
+            replace_listing_photo(
+                db_session,
+                listing.id,
+                owner.id,
+                photo.id,
+                b"replacement content",
+                storage,
+            )
+
+    assert exc_info.value is database_error
+    assert len(storage.deleted) == 1
+    assert storage.deleted[0] != old_storage_key
+    assert storage.deleted[0] not in storage.saved
+    assert "Failed to roll back photo replacement transaction." in caplog.text
+    assert "database rollback failed" in caplog.text
+
+
+def test_old_photo_delete_failure_is_logged_after_successful_replacement(
+    db_session,
+    caplog,
+):
+    owner, listing = create_listing(db_session)
+    storage = FakeStorage()
+    photo = add_listing_photos(db_session, listing, storage, count=1)[0]
+    old_storage_key = photo.storage_key
+    storage.delete_error = RuntimeError("storage delete failed")
+
+    with caplog.at_level(logging.ERROR, logger="app.modules.listings.service"):
+        replaced_photo = replace_listing_photo(
+            db_session,
+            listing.id,
+            owner.id,
+            photo.id,
+            b"replacement content",
+            storage,
+        )
+
+    assert replaced_photo.storage_key != old_storage_key
+    assert db_session.get(ListingPhoto, photo.id).storage_key == (
+        replaced_photo.storage_key
+    )
+    assert old_storage_key in storage.saved
+    assert storage.saved[replaced_photo.storage_key] == b"replacement content"
+    assert storage.deleted == [old_storage_key]
+    assert old_storage_key in caplog.text
+    assert "Failed to delete old stored photo" in caplog.text
 
 
 def test_delete_removes_photo_metadata_and_storage_object(db_session):

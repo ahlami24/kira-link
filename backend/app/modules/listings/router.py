@@ -46,6 +46,7 @@ from app.modules.listings.service import (
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
+    replace_listing_photo,
     upload_listing_photo,
 )
 from app.modules.users.models import User
@@ -71,6 +72,62 @@ def browse_listings(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Public listing data is temporarily unavailable.",
+        ) from exc
+
+
+@router.put(
+    "/{listing_id}/photos/{photo_id}",
+    response_model=ListingPhotoResponse,
+)
+def replace_photo(
+    listing_id: UUID,
+    photo_id: UUID,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_backend),
+):
+    try:
+        content = read_validated_photo(
+            file.file,
+            settings.MAX_PHOTO_SIZE_BYTES,
+        )
+    except PhotoTooLargeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+    except UnsupportedPhotoFormatError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=str(exc),
+        ) from exc
+    except InvalidPhotoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    finally:
+        file.file.close()
+
+    try:
+        return replace_listing_photo(
+            db,
+            listing_id,
+            current_user.id,
+            photo_id,
+            content,
+            storage,
+        )
+    except ListingPhotoNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing photo not found.",
+        ) from exc
+    except ListingPhotoStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
         ) from exc
 
 

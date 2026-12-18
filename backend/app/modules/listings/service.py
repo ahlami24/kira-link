@@ -123,6 +123,82 @@ def upload_listing_photo(
         raise
 
 
+def replace_listing_photo(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+    photo_id: UUID,
+    content: bytes,
+    storage: StorageBackend,
+) -> ListingPhoto:
+    storage_key: str | None = None
+    storage_save_attempted = False
+
+    try:
+        listing = db.scalar(
+            select(Listing)
+            .where(
+                Listing.id == listing_id,
+                Listing.owner_id == owner_id,
+            )
+            .with_for_update()
+        )
+
+        if listing is None:
+            raise ListingPhotoNotFoundError
+
+        if listing.lifecycle_status not in {"draft", "pending_review", "rejected"}:
+            raise ListingPhotoStateConflictError(
+                "Photos cannot be replaced for this listing status."
+            )
+
+        photo = db.scalar(
+            select(ListingPhoto).where(
+                ListingPhoto.id == photo_id,
+                ListingPhoto.listing_id == listing.id,
+            )
+        )
+
+        if photo is None:
+            raise ListingPhotoNotFoundError
+
+        old_storage_key = photo.storage_key
+        storage_key = f"listings/{listing.id}/{uuid4()}"
+        storage_save_attempted = True
+        storage.save(storage_key, content)
+
+        photo.storage_key = storage_key
+        db.flush()
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Failed to roll back photo replacement transaction.")
+
+        if storage_save_attempted and storage_key is not None:
+            try:
+                storage.delete(storage_key)
+            except Exception:
+                logger.exception(
+                    "Failed to clean up replacement photo %s after storage or "
+                    "database failure.",
+                    storage_key,
+                )
+
+        raise
+
+    try:
+        storage.delete(old_storage_key)
+    except Exception:
+        logger.exception(
+            "Failed to delete old stored photo %s after photo replacement.",
+            old_storage_key,
+        )
+
+    return photo
+
+
 def delete_listing_photo(
     db: Session,
     listing_id: UUID,

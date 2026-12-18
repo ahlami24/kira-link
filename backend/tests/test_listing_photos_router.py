@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.config import settings
 from app.core.database import get_db
@@ -151,6 +151,21 @@ def make_image(image_format):
 def upload_photo(client, listing_id, headers, content, filename="upload.jpg"):
     return client.post(
         f"/listings/{listing_id}/photos",
+        headers=headers,
+        files={"file": (filename, content, "image/jpeg")},
+    )
+
+
+def replace_photo(
+    client,
+    listing_id,
+    photo_id,
+    headers,
+    content,
+    filename="replace.jpg",
+):
+    return client.put(
+        f"/listings/{listing_id}/photos/{photo_id}",
         headers=headers,
         files={"file": (filename, content, "image/jpeg")},
     )
@@ -726,3 +741,291 @@ def test_unexpected_storage_error_is_not_converted_to_not_found(
 
     with pytest.raises(RuntimeError, match="storage unavailable"):
         retrieve_photo(client, listing.id, photo.id, headers)
+
+
+def test_replace_photo_returns_existing_metadata_and_updates_storage(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage, position=2)
+    old_storage_key = photo.storage_key
+    content = make_image("PNG")
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photo.id,
+        headers,
+        content,
+    )
+
+    assert response.status_code == 200
+    response_data = response.json()
+    assert response_data["id"] == str(photo.id)
+    assert response_data["listing_id"] == str(listing.id)
+    assert response_data["position"] == 2
+    assert "storage_key" not in response_data
+    persisted_photo = db_session.get(ListingPhoto, photo.id)
+    assert persisted_photo is not None
+    assert persisted_photo.storage_key != old_storage_key
+    assert persisted_photo.storage_key in photo_storage.saved
+    assert photo_storage.saved[persisted_photo.storage_key] == content
+    assert old_storage_key not in photo_storage.saved
+    assert photo_storage.deleted == [old_storage_key]
+
+
+def test_replace_photo_requires_authentication(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    old_storage_key = photo.storage_key
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photo.id,
+        None,
+        make_image("JPEG"),
+    )
+
+    assert response.status_code == 401
+    assert db_session.get(ListingPhoto, photo.id).storage_key == old_storage_key
+    assert photo_storage.deleted == []
+
+
+def test_non_owner_cannot_replace_photo(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    old_storage_key = photo.storage_key
+    _, other_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+        full_name="Photo Replacement User",
+    )
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photo.id,
+        other_headers,
+        make_image("JPEG"),
+    )
+
+    assert response.status_code == 404
+    assert db_session.get(ListingPhoto, photo.id).storage_key == old_storage_key
+    assert photo_storage.deleted == []
+
+
+def test_replace_photo_for_unknown_listing_returns_404(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = replace_photo(
+        client,
+        uuid4(),
+        photo.id,
+        headers,
+        make_image("JPEG"),
+    )
+
+    assert response.status_code == 404
+    assert photo_storage.deleted == []
+
+
+def test_replace_unknown_photo_returns_404(client, db_session, photo_storage):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+
+    response = replace_photo(
+        client,
+        listing.id,
+        uuid4(),
+        headers,
+        make_image("JPEG"),
+    )
+
+    assert response.status_code == 404
+    assert photo_storage.deleted == []
+
+
+def test_replace_photo_from_another_listing_returns_404(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    other_listing = Listing(
+        owner_id=owner.id,
+        property_type_id=listing.property_type_id,
+        area_id=listing.area_id,
+        monthly_rent=Decimal("1000.00"),
+        description="Another replacement listing.",
+        lifecycle_status="draft",
+        availability_status="available",
+    )
+    db_session.add(other_listing)
+    db_session.commit()
+    photo = add_photo(db_session, other_listing, photo_storage)
+    old_storage_key = photo.storage_key
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photo.id,
+        headers,
+        make_image("JPEG"),
+    )
+
+    assert response.status_code == 404
+    assert db_session.get(ListingPhoto, photo.id).storage_key == old_storage_key
+    assert photo_storage.deleted == []
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["approved_unpaid", "published", "expired", "archived"],
+)
+def test_replace_photo_rejects_disallowed_listing_lifecycle(
+    client,
+    db_session,
+    photo_storage,
+    lifecycle_status,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status)
+    photo = add_photo(db_session, listing, photo_storage)
+    old_storage_key = photo.storage_key
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photo.id,
+        headers,
+        make_image("JPEG"),
+    )
+
+    assert response.status_code == 409
+    assert db_session.get(ListingPhoto, photo.id).storage_key == old_storage_key
+    assert photo_storage.deleted == []
+
+
+def test_replace_photo_rejects_oversized_content(
+    client,
+    db_session,
+    monkeypatch,
+    photo_storage,
+):
+    monkeypatch.setattr(settings, "MAX_PHOTO_SIZE_BYTES", 64)
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photo.id,
+        headers,
+        b"x" * 65,
+    )
+
+    assert response.status_code == 413
+    assert photo_storage.deleted == []
+
+
+def test_replace_photo_rejects_unsupported_content(
+    client,
+    db_session,
+    photo_storage,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photo.id,
+        headers,
+        make_image("GIF"),
+        filename="replacement.gif",
+    )
+
+    assert response.status_code == 415
+    assert photo_storage.deleted == []
+
+
+@pytest.mark.parametrize(
+    "content_kind",
+    ["malformed", "truncated"],
+)
+def test_replace_photo_rejects_malformed_or_truncated_content(
+    client,
+    db_session,
+    photo_storage,
+    content_kind,
+):
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photo = add_photo(db_session, listing, photo_storage)
+    content = (
+        b"not an image" if content_kind == "malformed" else make_image("JPEG")[:20]
+    )
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photo.id,
+        headers,
+        content,
+    )
+
+    assert response.status_code == 422
+    assert photo_storage.deleted == []
+
+
+def test_replace_photo_works_at_maximum_photo_count(
+    client,
+    db_session,
+    monkeypatch,
+    photo_storage,
+):
+    monkeypatch.setattr(settings, "MAX_PHOTOS_PER_LISTING", 2)
+    owner, headers = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner)
+    photos = [
+        add_photo(db_session, listing, photo_storage, position=position)
+        for position in range(2)
+    ]
+
+    response = replace_photo(
+        client,
+        listing.id,
+        photos[1].id,
+        headers,
+        make_image("JPEG"),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(photos[1].id)
+    assert response.json()["position"] == photos[1].position
+    assert "storage_key" not in response.json()
+    assert db_session.scalar(select(func.count()).select_from(ListingPhoto)) == 2
