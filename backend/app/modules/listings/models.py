@@ -1,11 +1,15 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
+    JSON,
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     Numeric,
@@ -16,6 +20,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -36,6 +41,10 @@ class Listing(Base):
         CheckConstraint(
             "seating_capacity IS NULL OR seating_capacity > 0",
             name="ck_listings_seating_capacity_positive",
+        ),
+        CheckConstraint(
+            "content_version > 0",
+            name="ck_listings_content_version_positive",
         ),
         CheckConstraint(
             """
@@ -108,6 +117,13 @@ class Listing(Base):
     location_detail: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
+    )
+
+    content_version: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
     )
 
     lifecycle_status: Mapped[str] = mapped_column(
@@ -254,6 +270,269 @@ class ListingReview(Base):
         Text,
         nullable=True,
     )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+
+_snapshot_fields = (
+    "property_type_id",
+    "area_id",
+    "monthly_rent",
+    "size_sqm",
+    "seating_capacity",
+    "description",
+    "location_detail",
+)
+
+_sqlite_snapshot_check = " AND ".join(
+    (
+        "json_type({column}) = 'object'",
+        *(
+            f"json_type({{column}}, '$.{field}') IS NOT NULL"
+            for field in _snapshot_fields
+        ),
+        *(
+            f"json_type({{column}}, '$.{field}') = 'text'"
+            for field in (
+                "property_type_id",
+                "area_id",
+                "monthly_rent",
+                "description",
+            )
+        ),
+        *(
+            f"json_type({{column}}, '$.{field}') IN ('text', 'null')"
+            for field in ("size_sqm", "location_detail")
+        ),
+        "json_type({column}, '$.seating_capacity') IN ('integer', 'null')",
+    )
+)
+
+_postgres_snapshot_check = " AND ".join(
+    (
+        "jsonb_typeof({column}) = 'object'",
+        "{column} ?& ARRAY["
+        + ", ".join(f"'{field}'" for field in _snapshot_fields)
+        + "]",
+        *(
+            f"jsonb_typeof({{column}}->'{field}') = 'string'"
+            for field in (
+                "property_type_id",
+                "area_id",
+                "monthly_rent",
+                "description",
+            )
+        ),
+        *(
+            f"jsonb_typeof({{column}}->'{field}') IN ('string', 'null')"
+            for field in ("size_sqm", "location_detail")
+        ),
+        "jsonb_typeof({column}->'seating_capacity') IN ('number', 'null')",
+    )
+)
+
+
+class ListingRevision(Base):
+    __tablename__ = "listing_revisions"
+
+    __table_args__ = (
+        CheckConstraint(
+            "revision_number > 0",
+            name="ck_listing_revisions_revision_number_positive",
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'pending_review', 'rejected', 'stale', 'applied')",
+            name="ck_listing_revisions_valid_status",
+        ),
+        CheckConstraint(
+            "base_listing_version > 0",
+            name="ck_listing_revisions_base_version_positive",
+        ),
+        CheckConstraint(
+            "snapshot_schema_version > 0",
+            name="ck_listing_revisions_schema_version_positive",
+        ),
+        CheckConstraint(
+            _sqlite_snapshot_check.format(column="base_snapshot"),
+            name="ck_listing_revisions_base_snapshot_fields",
+        ).ddl_if(dialect="sqlite"),
+        CheckConstraint(
+            _sqlite_snapshot_check.format(column="proposed_snapshot"),
+            name="ck_listing_revisions_proposed_snapshot_fields",
+        ).ddl_if(dialect="sqlite"),
+        CheckConstraint(
+            _postgres_snapshot_check.format(column="base_snapshot"),
+            name="ck_listing_revisions_base_snapshot_fields",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            _postgres_snapshot_check.format(column="proposed_snapshot"),
+            name="ck_listing_revisions_proposed_snapshot_fields",
+        ).ddl_if(dialect="postgresql"),
+        UniqueConstraint(
+            "listing_id",
+            "revision_number",
+            name="uq_listing_revisions_listing_revision_number",
+        ),
+        UniqueConstraint(
+            "id",
+            "listing_id",
+            name="uq_listing_revisions_id_listing",
+        ),
+        ForeignKeyConstraint(
+            ["supersedes_revision_id", "listing_id"],
+            ["listing_revisions.id", "listing_revisions.listing_id"],
+            ondelete="RESTRICT",
+            name="fk_listing_revisions_supersedes_same_listing",
+        ),
+        Index(
+            "uq_listing_revisions_one_active_per_listing",
+            "listing_id",
+            unique=True,
+            postgresql_where=text("status IN ('draft', 'pending_review')"),
+            sqlite_where=text("status IN ('draft', 'pending_review')"),
+        ),
+        Index(
+            "ix_listing_revisions_pending_queue",
+            "status",
+            "submitted_at",
+            "id",
+        ),
+        Index(
+            "ix_listing_revisions_owner_history",
+            "listing_id",
+            "revision_number",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    listing_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("listings.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    created_by_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    supersedes_revision_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
+
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+
+    base_listing_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    snapshot_schema_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
+    )
+
+    base_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+    )
+
+    proposed_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    decided_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    stale_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    stale_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ListingRevisionReview(Base):
+    __tablename__ = "listing_revision_reviews"
+
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('approved', 'rejected')",
+            name="ck_listing_revision_reviews_valid_decision",
+        ),
+        CheckConstraint(
+            """
+            (decision = 'approved' AND reason IS NULL)
+            OR (
+                decision = 'rejected'
+                AND reason IS NOT NULL
+                AND length(trim(reason)) > 0
+                AND length(reason) <= 1000
+            )
+            """,
+            name="ck_listing_revision_reviews_reason_matches_decision",
+        ),
+        UniqueConstraint(
+            "revision_id",
+            name="uq_listing_revision_reviews_revision_id",
+        ),
+        Index("ix_listing_revision_reviews_admin_id", "admin_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("listing_revisions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    admin_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    decision: Mapped[str] = mapped_column(String(10), nullable=False)
+
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

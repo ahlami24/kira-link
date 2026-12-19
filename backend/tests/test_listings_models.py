@@ -4,9 +4,53 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.catalogue.models import PropertyCategory, PropertyType
-from app.modules.listings.models import Listing, ListingPhoto, ListingReview
+from app.modules.listings.models import (
+    Listing,
+    ListingPhoto,
+    ListingReview,
+    ListingRevision,
+    ListingRevisionReview,
+)
 from app.modules.locations.models import Area, Neighborhood, Town
 from app.modules.users.models import User
+
+
+def revision_snapshot(listing):
+    return {
+        "property_type_id": str(listing.property_type_id),
+        "area_id": str(listing.area_id),
+        "monthly_rent": "15000.00",
+        "size_sqm": None,
+        "seating_capacity": None,
+        "description": "Spacious apartment.",
+        "location_detail": None,
+    }
+
+
+def create_listing_revision(
+    db_session,
+    listing,
+    *,
+    revision_number=1,
+    status="draft",
+    supersedes_revision_id=None,
+    base_listing_version=1,
+    base_snapshot=None,
+    proposed_snapshot=None,
+):
+    snapshot = revision_snapshot(listing)
+    return ListingRevision(
+        listing_id=listing.id,
+        revision_number=revision_number,
+        created_by_id=listing.owner_id,
+        supersedes_revision_id=supersedes_revision_id,
+        status=status,
+        base_listing_version=base_listing_version,
+        base_snapshot=snapshot if base_snapshot is None else base_snapshot,
+        proposed_snapshot=(
+            snapshot if proposed_snapshot is None else proposed_snapshot
+        ),
+    )
 
 
 def create_listing_dependencies(db_session):
@@ -61,6 +105,31 @@ def test_listing_accepts_valid_record(db_session):
     assert listing.id is not None
     assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
+    assert listing.content_version == 1
+
+
+@pytest.mark.parametrize("content_version", [0, -1])
+def test_listing_rejects_non_positive_content_version(
+    db_session,
+    content_version,
+):
+    user, property_type, area = create_listing_dependencies(db_session)
+
+    db_session.add(
+        Listing(
+            owner_id=user.id,
+            property_type_id=property_type.id,
+            area_id=area.id,
+            monthly_rent=Decimal("15000.00"),
+            description="Spacious apartment.",
+            content_version=content_version,
+        )
+    )
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
 
 
 @pytest.mark.parametrize("rent", [Decimal("0"), Decimal("-100")])
@@ -420,6 +489,379 @@ def test_listing_review_rejects_invalid_decisions_or_reasons(
             admin_id=user.id,
             decision=decision,
             reason=reason,
+        )
+    )
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+def test_listing_revision_accepts_required_snapshots(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    revision = create_listing_revision(db_session, listing)
+    db_session.add(revision)
+    db_session.commit()
+
+    assert revision.id is not None
+    assert revision.listing_id == listing.id
+    assert revision.created_by_id == user.id
+    assert revision.revision_number == 1
+    assert revision.status == "draft"
+    assert revision.base_listing_version == 1
+    assert revision.snapshot_schema_version == 1
+    assert set(revision.base_snapshot) == {
+        "property_type_id",
+        "area_id",
+        "monthly_rent",
+        "size_sqm",
+        "seating_capacity",
+        "description",
+        "location_detail",
+    }
+    assert revision.base_snapshot["property_type_id"] == str(property_type.id)
+    assert revision.base_snapshot["monthly_rent"] == "15000.00"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("revision_number", 0),
+        ("base_listing_version", 0),
+        ("snapshot_schema_version", 0),
+    ],
+)
+def test_listing_revision_rejects_non_positive_values(
+    db_session,
+    field,
+    value,
+):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    revision = create_listing_revision(db_session, listing)
+    setattr(revision, field, value)
+    db_session.add(revision)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["invalid", "approved", "published"],
+)
+def test_listing_revision_rejects_invalid_status(db_session, status):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    db_session.add(create_listing_revision(db_session, listing, status=status))
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+@pytest.mark.parametrize("snapshot_field", ["base_snapshot", "proposed_snapshot"])
+def test_listing_revision_requires_all_snapshot_fields(
+    db_session,
+    snapshot_field,
+):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    snapshot = revision_snapshot(listing)
+    del snapshot["location_detail"]
+    revision = create_listing_revision(db_session, listing)
+    setattr(revision, snapshot_field, snapshot)
+    db_session.add(revision)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+def test_listing_revision_requires_snapshot_objects(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    revision = create_listing_revision(db_session, listing)
+    revision.proposed_snapshot = ["not", "an", "object"]
+    db_session.add(revision)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+@pytest.mark.parametrize("snapshot_field", ["base_snapshot", "proposed_snapshot"])
+def test_listing_revision_requires_both_snapshot_columns(
+    db_session,
+    snapshot_field,
+):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    revision = create_listing_revision(db_session, listing)
+    setattr(revision, snapshot_field, None)
+    db_session.add(revision)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+def test_listing_revision_number_is_unique_per_listing(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    db_session.add_all(
+        [
+            create_listing_revision(db_session, listing, status="rejected"),
+            create_listing_revision(db_session, listing, status="applied"),
+        ]
+    )
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+def test_listing_revision_correction_must_reference_same_listing(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    first_listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="First apartment.",
+    )
+    second_listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("18000.00"),
+        description="Second apartment.",
+    )
+    db_session.add_all([first_listing, second_listing])
+    db_session.flush()
+    parent = create_listing_revision(
+        db_session,
+        first_listing,
+        status="rejected",
+    )
+    db_session.add(parent)
+    db_session.flush()
+    correction = create_listing_revision(
+        db_session,
+        second_listing,
+        supersedes_revision_id=parent.id,
+    )
+    db_session.add(correction)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+def test_listing_revision_allows_only_one_active_revision_per_listing(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    db_session.add(create_listing_revision(db_session, listing, status="draft"))
+    db_session.commit()
+
+    db_session.add(
+        create_listing_revision(
+            db_session,
+            listing,
+            revision_number=2,
+            status="pending_review",
+        )
+    )
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [("approved", None), ("rejected", "Needs clearer photos.")],
+)
+def test_listing_revision_review_accepts_valid_decisions(
+    db_session,
+    decision,
+    reason,
+):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    revision = create_listing_revision(db_session, listing, status="pending_review")
+    db_session.add(revision)
+    db_session.flush()
+    review = ListingRevisionReview(
+        revision_id=revision.id,
+        admin_id=user.id,
+        decision=decision,
+        reason=reason,
+    )
+    db_session.add(review)
+    db_session.commit()
+
+    assert review.id is not None
+    assert review.revision_id == revision.id
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [
+        ("invalid", None),
+        ("approved", "unexpected reason"),
+        ("rejected", None),
+        ("rejected", "   "),
+        ("rejected", "x" * 1001),
+    ],
+)
+def test_listing_revision_review_rejects_invalid_decisions_or_reasons(
+    db_session,
+    decision,
+    reason,
+):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    revision = create_listing_revision(db_session, listing)
+    db_session.add(revision)
+    db_session.flush()
+    db_session.add(
+        ListingRevisionReview(
+            revision_id=revision.id,
+            admin_id=user.id,
+            decision=decision,
+            reason=reason,
+        )
+    )
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+def test_listing_revision_allows_only_one_review_decision(db_session):
+    user, property_type, area = create_listing_dependencies(db_session)
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        monthly_rent=Decimal("15000.00"),
+        description="Spacious apartment.",
+    )
+    db_session.add(listing)
+    db_session.flush()
+    revision = create_listing_revision(db_session, listing)
+    db_session.add(revision)
+    db_session.flush()
+    db_session.add(
+        ListingRevisionReview(
+            revision_id=revision.id,
+            admin_id=user.id,
+            decision="approved",
+        )
+    )
+    db_session.commit()
+    db_session.add(
+        ListingRevisionReview(
+            revision_id=revision.id,
+            admin_id=user.id,
+            decision="rejected",
+            reason="Please correct the listing.",
         )
     )
 

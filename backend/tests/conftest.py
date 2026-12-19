@@ -36,5 +36,7 @@ def db_session():
     with TestingSessionLocal() as session:
         yield session
 
-    Base.metadata.drop_all(bind=engine)
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        Base.metadata.drop_all(bind=connection)
     engine.dispose()

@@ -28,12 +28,15 @@ from app.modules.listings.photo_validation import (
 )
 from app.modules.listings.schemas import (
     AdminListingResponse,
+    AdminListingRevisionResponse,
     ListingCreate,
     ListingLocale,
     ListingPhotoReorderRequest,
     ListingPhotoResponse,
     ListingRejectionRequest,
     ListingResponse,
+    ListingRevisionCreateRequest,
+    ListingRevisionResponse,
     ListingUpdate,
     PublicListingResponse,
 )
@@ -42,6 +45,7 @@ from app.modules.listings.service import (
     InvalidAreaError,
     InvalidListingPhotoOrderError,
     InvalidListingReviewReasonError,
+    InvalidListingRevisionReviewReasonError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
     ListingNotFoundError,
@@ -49,23 +53,34 @@ from app.modules.listings.service import (
     ListingPhotoNotFoundError,
     ListingPhotoStateConflictError,
     ListingReviewStateConflictError,
+    ListingRevisionConflictError,
+    ListingRevisionNotFoundError,
+    ListingRevisionStateConflictError,
     ListingSubmissionStateConflictError,
     ListingUpdateStateConflictError,
     MissingTranslationError,
     approve_listing,
+    approve_listing_revision,
     create_listing,
+    create_listing_revision,
     delete_listing_photo,
+    get_listing_id_for_revision,
     get_listing_photo,
+    get_listing_revisions,
     get_owner_listings,
+    get_pending_listing_revisions,
     get_pending_review_listings,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
     reject_listing,
+    reject_listing_revision,
     reorder_listing_photos,
     replace_listing_photo,
     submit_listing_for_review,
+    submit_listing_revision,
     update_listing,
+    update_listing_revision,
     upload_listing_photo,
 )
 from app.modules.users.models import User
@@ -112,6 +127,17 @@ def list_pending_review_listings(
         ) from exc
 
 
+@router.get(
+    "/admin/pending-revisions",
+    response_model=list[AdminListingRevisionResponse],
+)
+def list_pending_listing_revisions(
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(get_current_admin),
+):
+    return get_pending_listing_revisions(db)
+
+
 @router.post(
     "/admin/{listing_id}/approve",
     response_model=ListingResponse,
@@ -131,6 +157,129 @@ def approve_listing_endpoint(
     except ListingReviewStateConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/admin/revisions/{revision_id}/approve",
+    response_model=ListingRevisionResponse,
+)
+def approve_listing_revision_endpoint(
+    revision_id: UUID,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(get_current_admin),
+):
+    try:
+        listing_id = get_listing_id_for_revision(db, revision_id)
+        revision = approve_listing_revision(
+            db,
+            listing_id,
+            revision_id,
+            current_admin.id,
+        )
+        if revision.status == "stale":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Listing revision is stale.",
+            )
+        return revision
+    except (ListingRevisionNotFoundError, ListingNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing or revision not found.",
+        ) from exc
+    except ListingRevisionStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except (InvalidPropertyTypeError, InvalidAreaError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidSeatingCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/admin/revisions/{revision_id}/reject",
+    response_model=ListingRevisionResponse,
+)
+def reject_listing_revision_endpoint(
+    revision_id: UUID,
+    rejection: ListingRejectionRequest,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(get_current_admin),
+):
+    try:
+        listing_id = get_listing_id_for_revision(db, revision_id)
+        return reject_listing_revision(
+            db,
+            listing_id,
+            revision_id,
+            current_admin.id,
+            rejection.reason,
+        )
+    except (ListingRevisionNotFoundError, ListingNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing or revision not found.",
+        ) from exc
+    except ListingRevisionStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except InvalidListingRevisionReviewReasonError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/{listing_id}/revisions/{revision_id}/submit",
+    response_model=ListingRevisionResponse,
+)
+def submit_listing_revision_endpoint(
+    listing_id: UUID,
+    revision_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        return submit_listing_revision(
+            db=db,
+            listing_id=listing_id,
+            owner_id=current_user.id,
+            revision_id=revision_id,
+        )
+    except (ListingNotFoundError, ListingRevisionNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing or revision not found.",
+        ) from exc
+    except (
+        ListingRevisionStateConflictError,
+        ListingRevisionConflictError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except (InvalidPropertyTypeError, InvalidAreaError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidSeatingCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 
@@ -309,6 +458,112 @@ def create_new_listing(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/{listing_id}/revisions",
+    response_model=ListingRevisionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_listing_revision_endpoint(
+    listing_id: UUID,
+    revision_data: ListingRevisionCreateRequest | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        return create_listing_revision(
+            db=db,
+            listing_id=listing_id,
+            owner_id=current_user.id,
+            based_on_revision_id=(
+                revision_data.based_on_revision_id if revision_data else None
+            ),
+        )
+    except (ListingNotFoundError, ListingRevisionNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing or revision not found.",
+        ) from exc
+    except (
+        ListingRevisionStateConflictError,
+        ListingRevisionConflictError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.patch(
+    "/{listing_id}/revisions/{revision_id}",
+    response_model=ListingRevisionResponse,
+)
+def update_listing_revision_endpoint(
+    listing_id: UUID,
+    revision_id: UUID,
+    listing_data: ListingUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        return update_listing_revision(
+            db=db,
+            listing_id=listing_id,
+            owner_id=current_user.id,
+            revision_id=revision_id,
+            listing_data=listing_data,
+        )
+    except (ListingNotFoundError, ListingRevisionNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing or revision not found.",
+        ) from exc
+    except (
+        ListingRevisionStateConflictError,
+        ListingRevisionConflictError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except InvalidPropertyTypeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidAreaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidSeatingCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/{listing_id}/revisions",
+    response_model=list[ListingRevisionResponse],
+)
+def get_listing_revisions_endpoint(
+    listing_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        return get_listing_revisions(
+            db=db,
+            listing_id=listing_id,
+            owner_id=current_user.id,
+        )
+    except ListingNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
         ) from exc
 
 

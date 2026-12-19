@@ -13,31 +13,47 @@ from app.modules.catalogue.models import (
     PropertyType,
     PropertyTypeTranslation,
 )
-from app.modules.listings.models import Listing, ListingPhoto, ListingReview
+from app.modules.listings.models import (
+    Listing,
+    ListingPhoto,
+    ListingReview,
+    ListingRevision,
+    ListingRevisionReview,
+)
 from app.modules.listings.schemas import ListingCreate, ListingUpdate
 from app.modules.listings.service import (
     InsufficientListingPhotosError,
     InvalidAreaError,
     InvalidListingReviewReasonError,
+    InvalidListingRevisionReviewReasonError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
     ListingNotFoundError,
     ListingPhotoNotFoundError,
     ListingReviewStateConflictError,
+    ListingRevisionConflictError,
+    ListingRevisionNotFoundError,
+    ListingRevisionStateConflictError,
     ListingSubmissionStateConflictError,
     ListingUpdateStateConflictError,
     MissingTranslationError,
     approve_listing,
+    approve_listing_revision,
     create_listing,
+    create_listing_revision,
+    get_listing_id_for_revision,
     get_owner_listings,
     get_pending_review_listings,
     get_public_listing,
     get_public_listings,
     get_recently_rented_listings,
     reject_listing,
+    reject_listing_revision,
     resolve_translation,
     submit_listing_for_review,
+    submit_listing_revision,
     update_listing,
+    update_listing_revision,
 )
 from app.modules.locations.models import (
     Area,
@@ -143,6 +159,28 @@ def create_review_admin(db_session):
     db_session.add(admin)
     db_session.commit()
     return admin
+
+
+def create_eligible_listing(db_session, lifecycle_status="approved_unpaid"):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = lifecycle_status
+    db_session.commit()
+    return owner, property_type, area, listing
+
+
+def create_submitted_revision(db_session, listing, owner):
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+    return submit_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+    )
 
 
 def test_create_listing_successfully(db_session):
@@ -280,6 +318,7 @@ def test_submit_listing_for_review_successfully(db_session):
 
     assert submitted.id == listing.id
     assert submitted.lifecycle_status == "pending_review"
+    assert submitted.content_version == 1
 
 
 def test_submit_listing_requires_configured_minimum_photo_count(db_session):
@@ -382,6 +421,7 @@ def test_approve_listing_records_review_without_publishing(db_session):
     )
 
     assert approved.lifecycle_status == "approved_unpaid"
+    assert approved.content_version == 1
     assert approved.expires_at is None
     assert approved.latest_review_decision == "approved"
     assert approved.rejection_reason is None
@@ -577,6 +617,662 @@ def test_review_history_is_preserved_across_resubmission_and_approval(db_session
     assert preserved_rejection.reason == original_reason == "Update the photos."
     assert preserved_rejection.created_at == original_created_at
     assert {review.decision for review in reviews} == {"approved", "rejected"}
+
+
+@pytest.mark.parametrize("lifecycle_status", ["approved_unpaid", "published"])
+def test_create_listing_revision_captures_json_safe_snapshots(
+    db_session,
+    lifecycle_status,
+):
+    owner, property_type, area, listing = create_eligible_listing(
+        db_session,
+        lifecycle_status,
+    )
+    listing.size_sqm = Decimal("90.50")
+    listing.location_detail = "Near town"
+    db_session.commit()
+
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    expected_snapshot = {
+        "property_type_id": str(property_type.id),
+        "area_id": str(area.id),
+        "monthly_rent": "15000.00",
+        "size_sqm": "90.50",
+        "seating_capacity": None,
+        "description": "Spacious property.",
+        "location_detail": "Near town",
+    }
+    assert revision.revision_number == 1
+    assert revision.status == "draft"
+    assert revision.base_listing_version == listing.content_version
+    assert revision.base_snapshot == expected_snapshot
+    assert revision.proposed_snapshot == expected_snapshot
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["draft", "pending_review", "rejected", "expired", "archived"],
+)
+def test_create_listing_revision_rejects_ineligible_listing_states(
+    db_session,
+    lifecycle_status,
+):
+    owner, _, _, listing = create_eligible_listing(
+        db_session,
+        lifecycle_status,
+    )
+
+    with pytest.raises(ListingRevisionStateConflictError):
+        create_listing_revision(db_session, listing.id, owner.id)
+
+    assert db_session.scalars(select(ListingRevision)).all() == []
+
+
+def test_create_listing_revision_hides_unknown_and_other_owner_listings(
+    db_session,
+):
+    owner, _, _, listing = create_eligible_listing(db_session)
+
+    with pytest.raises(ListingNotFoundError):
+        create_listing_revision(db_session, listing.id, uuid.uuid4())
+    with pytest.raises(ListingNotFoundError):
+        create_listing_revision(db_session, uuid.uuid4(), owner.id)
+
+
+def test_create_listing_revision_preserves_correction_lineage(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session, "published")
+    admin = create_review_admin(db_session)
+    rejected_revision = ListingRevision(
+        listing_id=listing.id,
+        revision_number=1,
+        created_by_id=owner.id,
+        status="rejected",
+        base_listing_version=listing.content_version,
+        base_snapshot={
+            "property_type_id": str(listing.property_type_id),
+            "area_id": str(listing.area_id),
+            "monthly_rent": "15000.00",
+            "size_sqm": None,
+            "seating_capacity": None,
+            "description": "Spacious property.",
+            "location_detail": None,
+        },
+        proposed_snapshot={
+            "property_type_id": str(listing.property_type_id),
+            "area_id": str(listing.area_id),
+            "monthly_rent": "17500.00",
+            "size_sqm": None,
+            "seating_capacity": None,
+            "description": "Proposed description.",
+            "location_detail": "Near the station",
+        },
+    )
+    db_session.add(rejected_revision)
+    db_session.flush()
+    rejected_review = ListingRevisionReview(
+        revision_id=rejected_revision.id,
+        admin_id=admin.id,
+        decision="rejected",
+        reason="Please clarify the location.",
+    )
+    db_session.add(rejected_review)
+    db_session.commit()
+    original_proposal = rejected_revision.proposed_snapshot.copy()
+
+    correction = create_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        based_on_revision_id=rejected_revision.id,
+    )
+
+    assert correction.revision_number == 2
+    assert correction.supersedes_revision_id == rejected_revision.id
+    assert correction.base_snapshot["monthly_rent"] == "15000.00"
+    assert correction.proposed_snapshot == original_proposal
+    assert db_session.get(ListingRevision, rejected_revision.id).status == "rejected"
+    assert db_session.get(ListingRevisionReview, rejected_review.id) is not None
+
+
+def test_create_listing_revision_rejects_cross_listing_correction(db_session):
+    owner, property_type, area, listing = create_eligible_listing(db_session)
+    other_listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    other_listing.lifecycle_status = "approved_unpaid"
+    rejected_revision = ListingRevision(
+        listing_id=other_listing.id,
+        revision_number=1,
+        created_by_id=owner.id,
+        status="rejected",
+        base_listing_version=other_listing.content_version,
+        base_snapshot=_listing_snapshot_for_test(other_listing),
+        proposed_snapshot=_listing_snapshot_for_test(other_listing),
+    )
+    db_session.add(rejected_revision)
+    db_session.commit()
+
+    with pytest.raises(ListingRevisionNotFoundError):
+        create_listing_revision(
+            db_session,
+            listing.id,
+            owner.id,
+            based_on_revision_id=rejected_revision.id,
+        )
+
+
+def test_create_listing_revision_reports_active_revision_conflict(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    create_listing_revision(db_session, listing.id, owner.id)
+
+    with pytest.raises(ListingRevisionConflictError):
+        create_listing_revision(db_session, listing.id, owner.id)
+
+
+def test_get_listing_id_for_revision_returns_listing_id(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    assert get_listing_id_for_revision(db_session, revision.id) == listing.id
+
+
+def test_get_listing_id_for_unknown_revision_raises_not_found(db_session):
+    with pytest.raises(ListingRevisionNotFoundError):
+        get_listing_id_for_revision(db_session, uuid.uuid4())
+
+
+def _listing_snapshot_for_test(listing):
+    return {
+        "property_type_id": str(listing.property_type_id),
+        "area_id": str(listing.area_id),
+        "monthly_rent": str(listing.monthly_rent),
+        "size_sqm": None if listing.size_sqm is None else str(listing.size_sqm),
+        "seating_capacity": listing.seating_capacity,
+        "description": listing.description,
+        "location_detail": listing.location_detail,
+    }
+
+
+def test_update_listing_revision_merges_partial_data_without_live_changes(
+    db_session,
+):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    updated = update_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+        ListingUpdate(
+            monthly_rent=Decimal("18000.00"),
+            location_detail="  Near the park  ",
+        ),
+    )
+
+    assert updated.proposed_snapshot["monthly_rent"] == "18000.00"
+    assert updated.proposed_snapshot["location_detail"] == "Near the park"
+    assert updated.proposed_snapshot["description"] == "Spacious property."
+    db_session.refresh(listing)
+    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.location_detail is None
+    assert listing.content_version == 1
+
+
+def test_update_listing_revision_validates_full_proposal(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    with pytest.raises(InvalidSeatingCapacityError):
+        update_listing_revision(
+            db_session,
+            listing.id,
+            owner.id,
+            revision.id,
+            ListingUpdate(seating_capacity=10),
+        )
+    with pytest.raises(InvalidAreaError):
+        update_listing_revision(
+            db_session,
+            listing.id,
+            owner.id,
+            revision.id,
+            ListingUpdate(area_id=uuid.uuid4()),
+        )
+
+    db_session.refresh(revision)
+    assert revision.proposed_snapshot["seating_capacity"] is None
+
+
+def test_update_listing_revision_checks_ownership_lineage_and_draft_state(
+    db_session,
+):
+    owner, property_type, area, listing = create_eligible_listing(db_session)
+    other_listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    other_listing.lifecycle_status = "approved_unpaid"
+    db_session.commit()
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    with pytest.raises(ListingNotFoundError):
+        update_listing_revision(
+            db_session,
+            listing.id,
+            uuid.uuid4(),
+            revision.id,
+            ListingUpdate(description="Changed"),
+        )
+    with pytest.raises(ListingRevisionNotFoundError):
+        update_listing_revision(
+            db_session,
+            other_listing.id,
+            owner.id,
+            revision.id,
+            ListingUpdate(description="Changed"),
+        )
+
+    revision.status = "rejected"
+    db_session.commit()
+    with pytest.raises(ListingRevisionStateConflictError):
+        update_listing_revision(
+            db_session,
+            listing.id,
+            owner.id,
+            revision.id,
+            ListingUpdate(description="Changed"),
+        )
+
+
+@pytest.mark.parametrize("operation", ["update", "submit", "approve", "reject"])
+def test_listing_revision_operations_reject_cross_listing_revision_ids(
+    db_session,
+    operation,
+):
+    owner, property_type, area, listing = create_eligible_listing(db_session)
+    other_listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    other_listing.lifecycle_status = "approved_unpaid"
+    db_session.commit()
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+    admin = create_review_admin(db_session)
+    if operation in {"approve", "reject"}:
+        submit_listing_revision(db_session, listing.id, owner.id, revision.id)
+
+    with pytest.raises(ListingRevisionNotFoundError):
+        if operation == "update":
+            update_listing_revision(
+                db_session,
+                other_listing.id,
+                owner.id,
+                revision.id,
+                ListingUpdate(description="Changed"),
+            )
+        elif operation == "submit":
+            submit_listing_revision(
+                db_session,
+                other_listing.id,
+                owner.id,
+                revision.id,
+            )
+        elif operation == "approve":
+            approve_listing_revision(
+                db_session,
+                other_listing.id,
+                revision.id,
+                admin.id,
+            )
+        else:
+            reject_listing_revision(
+                db_session,
+                other_listing.id,
+                revision.id,
+                admin.id,
+                "Please revise the details.",
+            )
+
+    db_session.refresh(revision)
+    assert revision.status == (
+        "pending_review" if operation in {"approve", "reject"} else "draft"
+    )
+
+
+def test_update_listing_revision_rejects_empty_and_allows_noop_patch(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    with pytest.raises(ValueError, match="At least one field"):
+        ListingUpdate()
+
+    unchanged = update_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+        ListingUpdate(description="Spacious property."),
+    )
+
+    assert unchanged.proposed_snapshot["description"] == "Spacious property."
+    assert unchanged.status == "draft"
+
+
+def test_submit_listing_revision_sets_status_and_prevents_resubmission(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    submitted = submit_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+    )
+    assert submitted.status == "pending_review"
+    assert submitted.submitted_at is not None
+    assert listing.lifecycle_status == "approved_unpaid"
+    assert listing.content_version == 1
+
+    with pytest.raises(ListingRevisionStateConflictError):
+        submit_listing_revision(db_session, listing.id, owner.id, revision.id)
+
+
+def test_submit_listing_revision_rejects_stale_base_version(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+    listing.content_version += 1
+    db_session.commit()
+
+    with pytest.raises(ListingRevisionConflictError):
+        submit_listing_revision(db_session, listing.id, owner.id, revision.id)
+
+
+def test_approve_listing_revision_applies_only_revision_fields(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session, "published")
+    listing.availability_status = "rented"
+    listing.expires_at = datetime.now(UTC) + timedelta(days=14)
+    listing.hold_expires_at = datetime.now(UTC) + timedelta(hours=1)
+    listing.rented_at = datetime.now(UTC) - timedelta(days=2)
+    db_session.commit()
+    original_metadata = (
+        listing.lifecycle_status,
+        listing.availability_status,
+        listing.expires_at,
+        listing.hold_expires_at,
+        listing.rented_at,
+    )
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+    revision = update_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+        ListingUpdate(
+            monthly_rent=Decimal("22000.00"),
+            size_sqm=Decimal("110.25"),
+            description="Revised property.",
+            location_detail="Near the park",
+        ),
+    )
+    submit_listing_revision(db_session, listing.id, owner.id, revision.id)
+    admin = create_review_admin(db_session)
+
+    approved = approve_listing_revision(
+        db_session,
+        listing.id,
+        revision.id,
+        admin.id,
+    )
+    db_session.refresh(listing)
+    review = db_session.scalar(
+        select(ListingRevisionReview).where(
+            ListingRevisionReview.revision_id == revision.id
+        )
+    )
+
+    assert approved.status == "applied"
+    assert approved.decided_at is not None
+    assert listing.content_version == 2
+    assert _listing_snapshot_for_test(listing) == approved.proposed_snapshot
+    assert listing.lifecycle_status == original_metadata[0]
+    assert listing.availability_status == original_metadata[1]
+    assert listing.expires_at.replace(tzinfo=UTC) == original_metadata[2]
+    assert listing.hold_expires_at.replace(tzinfo=UTC) == original_metadata[3]
+    assert listing.rented_at.replace(tzinfo=UTC) == original_metadata[4]
+    assert review is not None
+    assert review.admin_id == admin.id
+    assert review.decision == "approved"
+    assert review.reason is None
+
+
+def test_reject_listing_revision_preserves_listing_and_normalizes_reason(
+    db_session,
+):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    submitted = create_submitted_revision(db_session, listing, owner)
+    admin = create_review_admin(db_session)
+    listing_snapshot = _listing_snapshot_for_test(listing)
+    content_version = listing.content_version
+
+    rejected = reject_listing_revision(
+        db_session,
+        listing.id,
+        submitted.id,
+        admin.id,
+        "  Please update the description.  ",
+    )
+
+    assert rejected.status == "rejected"
+    assert rejected.decided_at is not None
+    db_session.refresh(listing)
+    assert _listing_snapshot_for_test(listing) == listing_snapshot
+    assert listing.content_version == content_version
+    review = db_session.scalar(
+        select(ListingRevisionReview).where(
+            ListingRevisionReview.revision_id == submitted.id
+        )
+    )
+    assert review is not None
+    assert review.reason == "Please update the description."
+
+
+@pytest.mark.parametrize("reason", ["   ", "x" * 1001])
+def test_reject_listing_revision_validates_reason(db_session, reason):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_submitted_revision(db_session, listing, owner)
+
+    with pytest.raises(InvalidListingRevisionReviewReasonError):
+        reject_listing_revision(
+            db_session,
+            listing.id,
+            revision.id,
+            uuid.uuid4(),
+            reason,
+        )
+
+    db_session.refresh(revision)
+    assert revision.status == "pending_review"
+    assert db_session.scalars(select(ListingRevisionReview)).all() == []
+
+
+def test_approve_listing_revision_commits_stale_state(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_submitted_revision(db_session, listing, owner)
+    admin = create_review_admin(db_session)
+    listing.content_version += 1
+    db_session.commit()
+
+    result = approve_listing_revision(
+        db_session,
+        listing.id,
+        revision.id,
+        admin.id,
+    )
+    db_session.expire_all()
+    stale_revision = db_session.get(ListingRevision, revision.id)
+
+    assert result.status == "stale"
+    assert stale_revision is not None
+    assert stale_revision.status == "stale"
+    assert stale_revision.stale_at is not None
+    assert stale_revision.stale_reason
+    assert db_session.scalars(select(ListingRevisionReview)).all() == []
+
+
+def test_revision_review_history_is_preserved(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    admin = create_review_admin(db_session)
+    first_revision = create_submitted_revision(db_session, listing, owner)
+    reject_listing_revision(
+        db_session,
+        listing.id,
+        first_revision.id,
+        admin.id,
+        "Please revise the details.",
+    )
+    first_review = db_session.scalar(
+        select(ListingRevisionReview).where(
+            ListingRevisionReview.revision_id == first_revision.id
+        )
+    )
+    correction = create_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        based_on_revision_id=first_revision.id,
+    )
+    submit_listing_revision(db_session, listing.id, owner.id, correction.id)
+    approve_listing_revision(db_session, listing.id, correction.id, admin.id)
+    reviews = db_session.scalars(
+        select(ListingRevisionReview).order_by(ListingRevisionReview.created_at)
+    ).all()
+
+    assert first_review is not None
+    assert db_session.get(ListingRevisionReview, first_review.id) is not None
+    assert len(reviews) == 2
+    assert {review.decision for review in reviews} == {"approved", "rejected"}
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["create", "update", "submit", "approve", "reject"],
+)
+def test_listing_revision_operations_roll_back_on_database_failure(
+    db_session,
+    monkeypatch,
+    operation,
+):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = None
+    if operation != "create":
+        revision = create_listing_revision(db_session, listing.id, owner.id)
+    admin = create_review_admin(db_session)
+    if operation in {"approve", "reject"}:
+        assert revision is not None
+        submit_listing_revision(db_session, listing.id, owner.id, revision.id)
+    original_proposal = (
+        revision.proposed_snapshot.copy() if revision is not None else None
+    )
+
+    def fail_commit():
+        raise RuntimeError("database commit failed")
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+
+    with pytest.raises(RuntimeError, match="database commit failed"):
+        if operation == "create":
+            create_listing_revision(db_session, listing.id, owner.id)
+        elif operation == "update":
+            assert revision is not None
+            update_listing_revision(
+                db_session,
+                listing.id,
+                owner.id,
+                revision.id,
+                ListingUpdate(description="Changed description."),
+            )
+        elif operation == "submit":
+            assert revision is not None
+            submit_listing_revision(db_session, listing.id, owner.id, revision.id)
+        elif operation == "approve":
+            assert revision is not None
+            approve_listing_revision(db_session, listing.id, revision.id, admin.id)
+        else:
+            assert revision is not None
+            reject_listing_revision(
+                db_session,
+                listing.id,
+                revision.id,
+                admin.id,
+                "Please revise the details.",
+            )
+
+    db_session.expire_all()
+    persisted_revisions = db_session.scalars(select(ListingRevision)).all()
+    if operation == "create":
+        assert persisted_revisions == []
+    else:
+        assert revision is not None
+        persisted_revision = db_session.get(ListingRevision, revision.id)
+        assert persisted_revision is not None
+        assert persisted_revision.status == (
+            "pending_review" if operation in {"approve", "reject"} else "draft"
+        )
+        assert persisted_revision.proposed_snapshot == original_proposal
+    assert len(persisted_revisions) == (0 if operation == "create" else 1)
+    assert db_session.scalars(select(ListingRevisionReview)).all() == []
+    assert db_session.get(Listing, listing.id).content_version == 1
+
+
+@pytest.mark.parametrize("lifecycle_status", ["draft", "rejected"])
+def test_direct_listing_content_updates_increment_version_and_record_history(
+    db_session,
+    lifecycle_status,
+):
+    owner, _, _, listing = create_eligible_listing(
+        db_session,
+        lifecycle_status,
+    )
+    before_snapshot = _listing_snapshot_for_test(listing)
+
+    updated = update_listing(
+        db_session,
+        listing.id,
+        owner.id,
+        ListingUpdate(description="Directly revised description."),
+    )
+    history = db_session.scalar(
+        select(ListingRevision).where(ListingRevision.listing_id == listing.id)
+    )
+
+    assert updated.content_version == 2
+    assert history is not None
+    assert history.status == "applied"
+    assert history.base_listing_version == 1
+    assert history.base_snapshot == before_snapshot
+    assert history.proposed_snapshot["description"] == ("Directly revised description.")
+
+
+def test_noop_direct_listing_update_does_not_increment_or_record_history(
+    db_session,
+):
+    owner, _, _, listing = create_eligible_listing(db_session, "draft")
+
+    updated = update_listing(
+        db_session,
+        listing.id,
+        owner.id,
+        ListingUpdate(description=listing.description),
+    )
+
+    assert updated.content_version == 1
+    assert db_session.scalars(select(ListingRevision)).all() == []
 
 
 def test_create_listing_with_optional_fields(db_session):

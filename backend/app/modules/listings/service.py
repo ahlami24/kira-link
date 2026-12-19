@@ -1,17 +1,26 @@
 import logging
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
 from app.modules.catalogue.models import PropertyCategory, PropertyType
-from app.modules.listings.models import Listing, ListingPhoto, ListingReview
+from app.modules.listings.models import (
+    Listing,
+    ListingPhoto,
+    ListingReview,
+    ListingRevision,
+    ListingRevisionReview,
+)
 from app.modules.listings.photo_validation import get_photo_media_type
 from app.modules.listings.schemas import (
     AdminListingResponse,
+    AdminListingRevisionResponse,
     ListingCreate,
     ListingLocale,
     ListingResponse,
@@ -79,6 +88,387 @@ class ListingUpdateStateConflictError(Exception):
 
 class InvalidListingReviewReasonError(Exception):
     pass
+
+
+class ListingRevisionNotFoundError(Exception):
+    pass
+
+
+class ListingRevisionStateConflictError(Exception):
+    pass
+
+
+class ListingRevisionConflictError(Exception):
+    pass
+
+
+class InvalidListingRevisionReviewReasonError(Exception):
+    pass
+
+
+LISTING_REVISION_FIELDS = (
+    "property_type_id",
+    "area_id",
+    "monthly_rent",
+    "size_sqm",
+    "seating_capacity",
+    "description",
+    "location_detail",
+)
+
+
+def _listing_snapshot(listing: Listing) -> dict[str, str | int | None]:
+    snapshot = {}
+    for field in LISTING_REVISION_FIELDS:
+        value = getattr(listing, field)
+        if isinstance(value, UUID):
+            value = str(value)
+        elif value is not None and field in {"monthly_rent", "size_sqm"}:
+            value = str(value)
+        snapshot[field] = value
+    return snapshot
+
+
+def _validate_listing_snapshot(db: Session, snapshot: dict) -> ListingCreate:
+    listing_data = ListingCreate(**snapshot)
+    property_type = _get_active_property_type(db, listing_data.property_type_id)
+    _get_active_area(db, listing_data.area_id)
+
+    if (
+        property_type.category.slug != "halls"
+        and listing_data.seating_capacity is not None
+    ):
+        raise InvalidSeatingCapacityError("Seating capacity is only allowed for halls.")
+
+    return listing_data
+
+
+def _next_listing_revision_number(db: Session, listing_id: UUID) -> int:
+    latest_number = db.scalar(
+        select(func.max(ListingRevision.revision_number)).where(
+            ListingRevision.listing_id == listing_id
+        )
+    )
+    return (latest_number or 0) + 1
+
+
+def _get_owned_listing_for_revision(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+) -> Listing:
+    listing = db.scalar(
+        select(Listing).where(Listing.id == listing_id).with_for_update()
+    )
+    if listing is None or listing.owner_id != owner_id:
+        raise ListingNotFoundError
+    return listing
+
+
+def _get_revision_for_listing(
+    db: Session,
+    listing_id: UUID,
+    revision_id: UUID,
+) -> ListingRevision:
+    revision = db.scalar(
+        select(ListingRevision)
+        .where(
+            ListingRevision.id == revision_id,
+            ListingRevision.listing_id == listing_id,
+        )
+        .with_for_update()
+    )
+    if revision is None:
+        raise ListingRevisionNotFoundError
+    return revision
+
+
+def get_listing_id_for_revision(
+    db: Session,
+    revision_id: UUID,
+) -> UUID:
+    listing_id = db.scalar(
+        select(ListingRevision.listing_id).where(ListingRevision.id == revision_id)
+    )
+    if listing_id is None:
+        raise ListingRevisionNotFoundError
+    return listing_id
+
+
+def get_listing_revisions(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+) -> list[ListingRevision]:
+    listing = db.scalar(
+        select(Listing.id).where(
+            Listing.id == listing_id,
+            Listing.owner_id == owner_id,
+        )
+    )
+
+    if listing is None:
+        raise ListingNotFoundError
+
+    return list(
+        db.scalars(
+            select(ListingRevision)
+            .where(ListingRevision.listing_id == listing_id)
+            .order_by(ListingRevision.revision_number.desc())
+        ).all()
+    )
+
+
+def _rollback_listing_revision_transaction(db: Session) -> None:
+    try:
+        db.rollback()
+    except Exception:
+        logger.exception("Failed to roll back listing revision transaction.")
+
+
+def create_listing_revision(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+    based_on_revision_id: UUID | None = None,
+) -> ListingRevision:
+    try:
+        listing = _get_owned_listing_for_revision(db, listing_id, owner_id)
+        if listing.lifecycle_status not in {"approved_unpaid", "published"}:
+            raise ListingRevisionStateConflictError(
+                "Only approved unpaid or published listings can be revised."
+            )
+
+        active_revision = db.scalar(
+            select(ListingRevision.id).where(
+                ListingRevision.listing_id == listing.id,
+                ListingRevision.status.in_(("draft", "pending_review")),
+            )
+        )
+        if active_revision is not None:
+            raise ListingRevisionConflictError(
+                "An active revision already exists for this listing."
+            )
+
+        base_snapshot = _listing_snapshot(listing)
+        proposed_snapshot = base_snapshot.copy()
+        supersedes_revision_id = None
+        if based_on_revision_id is not None:
+            rejected_revision = db.scalar(
+                select(ListingRevision)
+                .where(
+                    ListingRevision.id == based_on_revision_id,
+                    ListingRevision.listing_id == listing.id,
+                )
+                .with_for_update()
+            )
+            if rejected_revision is None:
+                raise ListingRevisionNotFoundError
+            if rejected_revision.status != "rejected":
+                raise ListingRevisionStateConflictError(
+                    "Only rejected revisions can be used as a correction."
+                )
+            proposed_snapshot = rejected_revision.proposed_snapshot.copy()
+            supersedes_revision_id = rejected_revision.id
+
+        revision = ListingRevision(
+            listing_id=listing.id,
+            revision_number=_next_listing_revision_number(db, listing.id),
+            created_by_id=owner_id,
+            supersedes_revision_id=supersedes_revision_id,
+            status="draft",
+            base_listing_version=listing.content_version,
+            base_snapshot=base_snapshot,
+            proposed_snapshot=proposed_snapshot,
+        )
+        db.add(revision)
+        db.flush()
+        db.commit()
+        db.refresh(revision)
+        return revision
+    except IntegrityError:
+        _rollback_listing_revision_transaction(db)
+        active_revision = db.scalar(
+            select(ListingRevision.id).where(
+                ListingRevision.listing_id == listing_id,
+                ListingRevision.status.in_(("draft", "pending_review")),
+            )
+        )
+        if active_revision is not None:
+            raise ListingRevisionConflictError(
+                "An active revision already exists for this listing."
+            ) from None
+        raise
+    except Exception:
+        _rollback_listing_revision_transaction(db)
+        raise
+
+
+def update_listing_revision(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+    revision_id: UUID,
+    listing_data: ListingUpdate,
+) -> ListingRevision:
+    try:
+        listing = _get_owned_listing_for_revision(db, listing_id, owner_id)
+        revision = _get_revision_for_listing(db, listing.id, revision_id)
+
+        if revision.status != "draft":
+            raise ListingRevisionStateConflictError(
+                "Only draft revisions can be updated."
+            )
+        if revision.base_listing_version != listing.content_version:
+            raise ListingRevisionConflictError(
+                "The listing changed after this revision was created."
+            )
+
+        merged_snapshot = revision.proposed_snapshot.copy()
+        merged_snapshot.update(listing_data.model_dump(exclude_unset=True))
+        validated = _validate_listing_snapshot(db, merged_snapshot)
+        revision.proposed_snapshot = {
+            field: (str(value) if isinstance(value, (UUID, Decimal)) else value)
+            for field, value in validated.model_dump().items()
+        }
+        db.commit()
+        db.refresh(revision)
+        return revision
+    except Exception:
+        _rollback_listing_revision_transaction(db)
+        raise
+
+
+def submit_listing_revision(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+    revision_id: UUID,
+) -> ListingRevision:
+    try:
+        listing = _get_owned_listing_for_revision(db, listing_id, owner_id)
+        revision = _get_revision_for_listing(db, listing.id, revision_id)
+
+        if revision.status != "draft":
+            raise ListingRevisionStateConflictError(
+                "Only draft revisions can be submitted."
+            )
+        if revision.base_listing_version != listing.content_version:
+            raise ListingRevisionConflictError(
+                "The listing changed after this revision was created."
+            )
+
+        validated = _validate_listing_snapshot(db, revision.proposed_snapshot)
+        revision.proposed_snapshot = {
+            field: (str(value) if isinstance(value, (UUID, Decimal)) else value)
+            for field, value in validated.model_dump().items()
+        }
+        revision.status = "pending_review"
+        revision.submitted_at = datetime.now(UTC)
+        db.commit()
+        db.refresh(revision)
+        return revision
+    except Exception:
+        _rollback_listing_revision_transaction(db)
+        raise
+
+
+def approve_listing_revision(
+    db: Session,
+    listing_id: UUID,
+    revision_id: UUID,
+    admin_id: UUID,
+) -> ListingRevision:
+    try:
+        listing = db.scalar(
+            select(Listing).where(Listing.id == listing_id).with_for_update()
+        )
+        if listing is None:
+            raise ListingNotFoundError
+        revision = _get_revision_for_listing(db, listing.id, revision_id)
+
+        if revision.status != "pending_review":
+            raise ListingRevisionStateConflictError(
+                "Only pending revisions can be approved."
+            )
+        if listing.lifecycle_status not in {"approved_unpaid", "published"}:
+            raise ListingRevisionStateConflictError(
+                "The listing is no longer eligible for revision approval."
+            )
+        if revision.base_listing_version != listing.content_version:
+            revision.status = "stale"
+            revision.stale_at = datetime.now(UTC)
+            revision.stale_reason = (
+                "Listing content changed after this revision was created."
+            )
+            db.commit()
+            db.refresh(revision)
+            return revision
+
+        validated = _validate_listing_snapshot(db, revision.proposed_snapshot)
+        for field in LISTING_REVISION_FIELDS:
+            setattr(listing, field, getattr(validated, field))
+        listing.content_version += 1
+        revision.status = "applied"
+        revision.decided_at = datetime.now(UTC)
+        db.add(
+            ListingRevisionReview(
+                revision_id=revision.id,
+                admin_id=admin_id,
+                decision="approved",
+                reason=None,
+            )
+        )
+        db.commit()
+        db.refresh(revision)
+        return revision
+    except Exception:
+        _rollback_listing_revision_transaction(db)
+        raise
+
+
+def reject_listing_revision(
+    db: Session,
+    listing_id: UUID,
+    revision_id: UUID,
+    admin_id: UUID,
+    reason: str,
+) -> ListingRevision:
+    try:
+        listing = db.scalar(
+            select(Listing).where(Listing.id == listing_id).with_for_update()
+        )
+        if listing is None:
+            raise ListingNotFoundError
+        revision = _get_revision_for_listing(db, listing.id, revision_id)
+
+        if revision.status != "pending_review":
+            raise ListingRevisionStateConflictError(
+                "Only pending revisions can be rejected."
+            )
+
+        normalized_reason = reason.strip()
+        if not normalized_reason or len(normalized_reason) > 1000:
+            raise InvalidListingRevisionReviewReasonError(
+                "A rejection reason between 1 and 1000 characters is required."
+            )
+
+        revision.status = "rejected"
+        revision.decided_at = datetime.now(UTC)
+        db.add(
+            ListingRevisionReview(
+                revision_id=revision.id,
+                admin_id=admin_id,
+                decision="rejected",
+                reason=normalized_reason,
+            )
+        )
+        db.commit()
+        db.refresh(revision)
+        return revision
+    except Exception:
+        _rollback_listing_revision_transaction(db)
+        raise
 
 
 def upload_listing_photo(
@@ -554,8 +944,27 @@ def update_listing(
         if "area_id" in updates:
             _get_active_area(db, updates["area_id"])
 
+        base_snapshot = _listing_snapshot(listing)
+        changed_content = any(
+            getattr(listing, field) != value for field, value in updates.items()
+        )
+        base_version = listing.content_version
         for field, value in updates.items():
             setattr(listing, field, value)
+
+        if changed_content:
+            listing.content_version += 1
+            db.add(
+                ListingRevision(
+                    listing_id=listing.id,
+                    revision_number=_next_listing_revision_number(db, listing.id),
+                    created_by_id=owner_id,
+                    status="applied",
+                    base_listing_version=base_version,
+                    base_snapshot=base_snapshot,
+                    proposed_snapshot=_listing_snapshot(listing),
+                )
+            )
 
         latest_review = None
         if listing.lifecycle_status == "rejected":
@@ -1034,6 +1443,45 @@ def get_pending_review_listings(
             photos_by_listing_id[row[0].id],
         )
         for row in rows
+    ]
+
+
+def get_pending_listing_revisions(
+    db: Session,
+) -> list[AdminListingRevisionResponse]:
+    statement = (
+        select(ListingRevision, Listing, User)
+        .join(Listing, ListingRevision.listing_id == Listing.id)
+        .join(User, Listing.owner_id == User.id)
+        .where(ListingRevision.status == "pending_review")
+        .order_by(
+            ListingRevision.submitted_at.asc().nullslast(),
+            ListingRevision.id.asc(),
+        )
+    )
+    rows = db.execute(statement).all()
+
+    return [
+        AdminListingRevisionResponse(
+            id=revision.id,
+            listing_id=revision.listing_id,
+            revision_number=revision.revision_number,
+            supersedes_revision_id=revision.supersedes_revision_id,
+            status=revision.status,
+            base_listing_version=revision.base_listing_version,
+            snapshot_schema_version=revision.snapshot_schema_version,
+            created_at=revision.created_at,
+            submitted_at=revision.submitted_at,
+            owner={
+                "id": owner.id,
+                "full_name": owner.full_name,
+                "phone_number": owner.phone_number,
+                "email": owner.email,
+            },
+            current_snapshot=_listing_snapshot(listing),
+            proposed_snapshot=revision.proposed_snapshot,
+        )
+        for revision, listing, owner in rows
     ]
 
 

@@ -106,6 +106,32 @@ class ListingUpdate(BaseModel):
         return _normalize_location_detail(value)
 
 
+class ListingRevisionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    based_on_revision_id: UUID | None = None
+
+
+class ListingRevisionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    listing_id: UUID
+    revision_number: int
+    supersedes_revision_id: UUID | None
+    status: Literal["draft", "pending_review", "rejected", "stale", "applied"]
+    base_listing_version: int
+    snapshot_schema_version: int
+    base_snapshot: dict[str, Any]
+    proposed_snapshot: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+    submitted_at: datetime | None
+    decided_at: datetime | None
+    stale_at: datetime | None
+    stale_reason: str | None
+
+
 class ListingRejectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -205,6 +231,21 @@ class AdminListingOwnerResponse(BaseModel):
     full_name: str
     phone_number: str
     email: str | None
+
+
+class AdminListingRevisionResponse(BaseModel):
+    id: UUID
+    listing_id: UUID
+    revision_number: int
+    supersedes_revision_id: UUID | None
+    status: Literal["pending_review"]
+    base_listing_version: int
+    snapshot_schema_version: int
+    created_at: datetime
+    submitted_at: datetime
+    owner: AdminListingOwnerResponse
+    current_snapshot: dict[str, Any]
+    proposed_snapshot: dict[str, Any]
 
 
 class AdminListingResponse(ListingResponse):

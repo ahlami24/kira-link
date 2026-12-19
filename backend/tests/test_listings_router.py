@@ -16,7 +16,13 @@ from app.modules.catalogue.models import (
     PropertyType,
     PropertyTypeTranslation,
 )
-from app.modules.listings.models import Listing, ListingPhoto, ListingReview
+from app.modules.listings.models import (
+    Listing,
+    ListingPhoto,
+    ListingReview,
+    ListingRevision,
+    ListingRevisionReview,
+)
 from app.modules.listings.service import (
     approve_listing,
     reject_listing,
@@ -31,6 +37,7 @@ from app.modules.locations.models import (
     TownTranslation,
 )
 from app.modules.users.models import User
+from app.modules.users.phone import normalize_phone_number
 
 
 @pytest.fixture
@@ -46,12 +53,12 @@ def client(db_session):
     app.dependency_overrides.clear()
 
 
-def register_and_login(client, db_session):
+def register_and_login(client, db_session, phone_number="0912345678"):
     registration = client.post(
         "/auth/register",
         json={
             "full_name": "Listing Owner",
-            "phone_number": "0912345678",
+            "phone_number": phone_number,
             "password": "SecurePass123!",
         },
     )
@@ -60,13 +67,16 @@ def register_and_login(client, db_session):
     login = client.post(
         "/auth/login",
         json={
-            "phone_number": "0912345678",
+            "phone_number": phone_number,
             "password": "SecurePass123!",
         },
     )
     assert login.status_code == 200
 
-    user = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    normalized_phone_number = normalize_phone_number(phone_number)
+    user = db_session.scalar(
+        select(User).where(User.phone_number == normalized_phone_number)
+    )
 
     return user, {"Authorization": f"Bearer {login.json()['access_token']}"}
 
@@ -1614,3 +1624,957 @@ def test_recently_rented_endpoint_is_not_treated_as_listing_id(client):
     response = client.get("/listings/recently-rented")
 
     assert response.status_code == 200
+
+
+def test_owner_can_create_listing_revision(client, db_session):
+    owner, owner_headers = register_and_login(client, db_session)
+    admin, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    # Approve the original listing.
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approval_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approval_response.status_code == 200
+    assert approval_response.json()["lifecycle_status"] == "approved_unpaid"
+
+    # Create a revision.
+    response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+
+    assert response.status_code == 201
+    data = response.json()
+
+    assert data["listing_id"] == str(listing.id)
+    assert data["revision_number"] == 1
+    assert data["status"] == "draft"
+    assert data["base_listing_version"] == listing.content_version
+    assert data["base_snapshot"] == data["proposed_snapshot"]
+    assert data["supersedes_revision_id"] is None
+
+    revision = db_session.get(ListingRevision, UUID(data["id"]))
+    assert revision is not None
+    assert revision.created_by_id == owner.id
+
+
+def test_non_owner_cannot_create_listing_revision(client, db_session):
+    owner, owner_headers = register_and_login(client, db_session)
+    other_user, other_headers = register_and_login(
+        client, db_session, phone_number="0912345679"
+    )
+    admin, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client, db_session, owner_headers, property_type, area
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approval_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approval_response.status_code == 200
+
+    response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=other_headers,
+    )
+
+    assert response.status_code == 404
+
+
+def test_owner_cannot_create_revision_for_draft_listing(client, db_session):
+    owner, owner_headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client, db_session, owner_headers, property_type, area
+    )
+
+    response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+
+    assert response.status_code == 409
+
+
+def test_owner_cannot_create_second_active_revision(client, db_session):
+    owner, owner_headers = register_and_login(client, db_session)
+    admin, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client, db_session, owner_headers, property_type, area
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approval_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approval_response.status_code == 200
+
+    first_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert first_response.status_code == 201
+
+    second_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+
+    assert second_response.status_code == 409
+
+
+def test_owner_can_update_draft_listing_revision(client, db_session):
+    owner, owner_headers = register_and_login(client, db_session)
+    admin, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client, db_session, owner_headers, property_type, area
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approval_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approval_response.status_code == 200
+
+    create_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_response.status_code == 201
+
+    revision_id = create_response.json()["id"]
+
+    update_response = client.patch(
+        f"/listings/{listing.id}/revisions/{revision_id}",
+        headers=owner_headers,
+        json={"monthly_rent": "18000.00"},
+    )
+
+    assert update_response.status_code == 200
+    data = update_response.json()
+
+    assert data["status"] == "draft"
+    assert data["proposed_snapshot"]["monthly_rent"] == "18000.00"
+
+    # The live listing must remain unchanged.
+    db_session.refresh(listing)
+    assert str(listing.monthly_rent) == "15000.00"
+
+
+def test_non_owner_cannot_update_listing_revision(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+
+    other_owner, other_owner_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+    )
+
+    admin, admin_headers = create_admin_headers(db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    # Create a listing as the first owner.
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    # Approve the listing so it becomes eligible for revisions.
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approve_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approve_response.status_code == 200
+
+    # The actual owner creates a revision.
+    create_revision_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_revision_response.status_code == 201
+
+    revision_id = create_revision_response.json()["id"]
+
+    # A different owner attempts to update that revision.
+    response = client.patch(
+        f"/listings/{listing.id}/revisions/{revision_id}",
+        json={"monthly_rent": "18000.00"},
+        headers=other_owner_headers,
+    )
+
+    assert response.status_code == 404
+
+    # Verify the live listing remains unchanged.
+    db_session.refresh(listing)
+    assert listing.monthly_rent == Decimal("15000.00")
+
+
+def test_owner_cannot_update_pending_revision(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+    admin, admin_headers = create_admin_headers(db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approve_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approve_response.status_code == 200
+
+    create_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_response.status_code == 201
+
+    revision_id = create_response.json()["id"]
+
+    # Submit the revision directly through the service for this state test.
+    from app.modules.listings.service import submit_listing_revision
+
+    submit_listing_revision(
+        db=db_session,
+        listing_id=listing.id,
+        owner_id=owner.id,
+        revision_id=UUID(revision_id),
+    )
+
+    response = client.patch(
+        f"/listings/{listing.id}/revisions/{revision_id}",
+        json={"monthly_rent": "18000.00"},
+        headers=owner_headers,
+    )
+
+    assert response.status_code == 409
+
+
+def test_owner_can_submit_listing_revision(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+    admin, admin_headers = create_admin_headers(db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approve_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approve_response.status_code == 200
+
+    create_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_response.status_code == 201
+
+    revision_id = create_response.json()["id"]
+
+    update_response = client.patch(
+        f"/listings/{listing.id}/revisions/{revision_id}",
+        json={"monthly_rent": "18000.00"},
+        headers=owner_headers,
+    )
+    assert update_response.status_code == 200
+
+    submit_response = client.post(
+        f"/listings/{listing.id}/revisions/{revision_id}/submit",
+        headers=owner_headers,
+    )
+
+    assert submit_response.status_code == 200
+    assert submit_response.json()["status"] == "pending_review"
+
+    db_session.refresh(listing)
+    assert listing.monthly_rent == Decimal("15000.00")
+
+
+def test_non_owner_cannot_submit_listing_revision(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+
+    _, other_owner_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+    )
+
+    _, admin_headers = create_admin_headers(db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approve_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approve_response.status_code == 200
+
+    create_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_response.status_code == 201
+
+    revision_id = create_response.json()["id"]
+
+    response = client.post(
+        f"/listings/{listing.id}/revisions/{revision_id}/submit",
+        headers=other_owner_headers,
+    )
+
+    assert response.status_code == 404
+
+
+def test_owner_cannot_submit_listing_revision_twice(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approve_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approve_response.status_code == 200
+
+    create_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_response.status_code == 201
+
+    revision_id = create_response.json()["id"]
+
+    first_submit = client.post(
+        f"/listings/{listing.id}/revisions/{revision_id}/submit",
+        headers=owner_headers,
+    )
+    assert first_submit.status_code == 200
+    assert first_submit.json()["status"] == "pending_review"
+
+    second_submit = client.post(
+        f"/listings/{listing.id}/revisions/{revision_id}/submit",
+        headers=owner_headers,
+    )
+
+    assert second_submit.status_code == 409
+
+
+def test_owner_can_get_listing_revision_history(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approve_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approve_response.status_code == 200
+
+    create_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_response.status_code == 201
+
+    response = client.get(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+    assert response.json()[0]["status"] == "draft"
+    assert response.json()[0]["revision_number"] == 1
+
+
+def test_owner_gets_empty_listing_revision_history(
+    client,
+    db_session,
+):
+    _, owner_headers = register_and_login(client, db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    response = client.get(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_non_owner_cannot_get_listing_revision_history(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+
+    _, other_owner_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+    )
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    response = client.get(
+        f"/listings/{listing.id}/revisions",
+        headers=other_owner_headers,
+    )
+
+    assert response.status_code == 404
+
+
+def test_owner_gets_listing_revision_history_newest_first(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    first_update = client.patch(
+        f"/listings/{listing.id}",
+        json={"monthly_rent": "16000.00"},
+        headers=owner_headers,
+    )
+    assert first_update.status_code == 200
+
+    second_update = client.patch(
+        f"/listings/{listing.id}",
+        json={"monthly_rent": "17000.00"},
+        headers=owner_headers,
+    )
+    assert second_update.status_code == 200
+
+    response = client.get(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+
+    assert response.status_code == 200
+
+    revisions = response.json()
+    assert len(revisions) == 2
+    assert [revision["revision_number"] for revision in revisions] == [2, 1]
+    assert [revision["status"] for revision in revisions] == [
+        "applied",
+        "applied",
+    ]
+
+
+def test_admin_can_get_pending_listing_revisions(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+
+    property_type, area = create_listing_dependencies(db_session)
+
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approve_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approve_response.status_code == 200
+
+    create_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_response.status_code == 201
+
+    revision_id = create_response.json()["id"]
+
+    update_response = client.patch(
+        f"/listings/{listing.id}/revisions/{revision_id}",
+        json={"monthly_rent": "18000.00"},
+        headers=owner_headers,
+    )
+    assert update_response.status_code == 200
+
+    submit_response = client.post(
+        f"/listings/{listing.id}/revisions/{revision_id}/submit",
+        headers=owner_headers,
+    )
+    assert submit_response.status_code == 200
+
+    response = client.get(
+        "/listings/admin/pending-revisions",
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 200
+
+    revisions = response.json()
+    assert len(revisions) == 1
+
+    revision = revisions[0]
+    assert revision["id"] == revision_id
+    assert revision["listing_id"] == str(listing.id)
+    assert revision["revision_number"] == 1
+    assert revision["status"] == "pending_review"
+    assert revision["owner"]["id"] == str(owner.id)
+    assert Decimal(revision["current_snapshot"]["monthly_rent"]) == Decimal("15000.00")
+    assert Decimal(revision["proposed_snapshot"]["monthly_rent"]) == Decimal("18000.00")
+
+
+def create_listing_revision_for_admin_queue(
+    client,
+    db_session,
+    owner_headers,
+    admin_headers,
+    property_type,
+    area,
+    status="pending_review",
+    submitted_at=None,
+):
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    approval_response = client.post(
+        f"/listings/admin/{listing.id}/approve",
+        headers=admin_headers,
+    )
+    assert approval_response.status_code == 200
+
+    create_response = client.post(
+        f"/listings/{listing.id}/revisions",
+        headers=owner_headers,
+    )
+    assert create_response.status_code == 201
+    revision_id = UUID(create_response.json()["id"])
+
+    if status != "draft":
+        submit_response = client.post(
+            f"/listings/{listing.id}/revisions/{revision_id}/submit",
+            headers=owner_headers,
+        )
+        assert submit_response.status_code == 200
+
+    revision = db_session.get(ListingRevision, revision_id)
+    if status not in {"draft", "pending_review"}:
+        revision.status = status
+    if submitted_at is not None:
+        revision.submitted_at = submitted_at
+    db_session.commit()
+    return revision
+
+
+def test_non_admin_cannot_get_pending_listing_revisions(client, db_session):
+    _, headers = register_and_login(client, db_session)
+
+    response = client.get(
+        "/listings/admin/pending-revisions",
+        headers=headers,
+    )
+
+    assert response.status_code == 403
+
+
+def test_pending_listing_revisions_excludes_non_pending_statuses(
+    client,
+    db_session,
+):
+    _, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+
+    for revision_status in ("draft", "rejected", "applied"):
+        create_listing_revision_for_admin_queue(
+            client,
+            db_session,
+            owner_headers,
+            admin_headers,
+            property_type,
+            area,
+            status=revision_status,
+        )
+
+    response = client.get(
+        "/listings/admin/pending-revisions",
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_pending_listing_revisions_queue_returns_empty_list(client, db_session):
+    _, admin_headers = create_admin_headers(db_session)
+
+    response = client.get(
+        "/listings/admin/pending-revisions",
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_pending_listing_revisions_are_ordered_by_submission_time(
+    client,
+    db_session,
+):
+    _, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+
+    newer_revision = create_listing_revision_for_admin_queue(
+        client,
+        db_session,
+        owner_headers,
+        admin_headers,
+        property_type,
+        area,
+        submitted_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+    older_revision = create_listing_revision_for_admin_queue(
+        client,
+        db_session,
+        owner_headers,
+        admin_headers,
+        property_type,
+        area,
+        submitted_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    response = client.get(
+        "/listings/admin/pending-revisions",
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 200
+    assert [revision["id"] for revision in response.json()] == [
+        str(older_revision.id),
+        str(newer_revision.id),
+    ]
+
+
+def test_admin_can_approve_pending_listing_revision(client, db_session):
+    _, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    revision = create_listing_revision_for_admin_queue(
+        client,
+        db_session,
+        owner_headers,
+        admin_headers,
+        property_type,
+        area,
+    )
+
+    response = client.post(
+        f"/listings/admin/revisions/{revision.id}/approve",
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(revision.id)
+    assert response.json()["status"] == "applied"
+
+
+def test_admin_can_reject_pending_listing_revision(client, db_session):
+    _, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    revision = create_listing_revision_for_admin_queue(
+        client,
+        db_session,
+        owner_headers,
+        admin_headers,
+        property_type,
+        area,
+    )
+    listing = db_session.get(Listing, revision.listing_id)
+    revision.proposed_snapshot = {
+        **revision.proposed_snapshot,
+        "monthly_rent": "18000.00",
+    }
+    db_session.commit()
+
+    response = client.post(
+        f"/listings/admin/revisions/{revision.id}/reject",
+        headers=admin_headers,
+        json={"reason": "  Please correct the details.  "},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "rejected"
+
+    review = db_session.scalar(
+        select(ListingRevisionReview).where(
+            ListingRevisionReview.revision_id == revision.id
+        )
+    )
+    assert review.reason == "Please correct the details."
+    db_session.refresh(listing)
+    assert listing.monthly_rent == Decimal("15000.00")
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_non_admin_cannot_review_listing_revision(
+    client,
+    db_session,
+    decision,
+):
+    _, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    revision = create_listing_revision_for_admin_queue(
+        client,
+        db_session,
+        owner_headers,
+        admin_headers,
+        property_type,
+        area,
+    )
+    request_kwargs = (
+        {"json": {"reason": "Please revise the details."}}
+        if decision == "reject"
+        else {}
+    )
+
+    response = client.post(
+        f"/listings/admin/revisions/{revision.id}/{decision}",
+        headers=owner_headers,
+        **request_kwargs,
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_listing_revision_review_returns_404_for_unknown_revision(
+    client,
+    db_session,
+    decision,
+):
+    _, admin_headers = create_admin_headers(db_session)
+    request_kwargs = (
+        {"json": {"reason": "Please revise the details."}}
+        if decision == "reject"
+        else {}
+    )
+
+    response = client.post(
+        f"/listings/admin/revisions/{uuid4()}/{decision}",
+        headers=admin_headers,
+        **request_kwargs,
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_listing_revision_review_rejects_non_pending_revision(
+    client,
+    db_session,
+    decision,
+):
+    _, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    revision = create_listing_revision_for_admin_queue(
+        client,
+        db_session,
+        owner_headers,
+        admin_headers,
+        property_type,
+        area,
+        status="draft",
+    )
+    request_kwargs = (
+        {"json": {"reason": "Please revise the details."}}
+        if decision == "reject"
+        else {}
+    )
+
+    response = client.post(
+        f"/listings/admin/revisions/{revision.id}/{decision}",
+        headers=admin_headers,
+        **request_kwargs,
+    )
+
+    assert response.status_code == 409
+
+
+def test_stale_listing_revision_approval_returns_conflict_and_keeps_stale_state(
+    client,
+    db_session,
+):
+    _, owner_headers = register_and_login(client, db_session)
+    _, admin_headers = create_admin_headers(db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    revision = create_listing_revision_for_admin_queue(
+        client,
+        db_session,
+        owner_headers,
+        admin_headers,
+        property_type,
+        area,
+    )
+    listing = db_session.get(Listing, revision.listing_id)
+    listing.content_version += 1
+    db_session.commit()
+
+    response = client.post(
+        f"/listings/admin/revisions/{revision.id}/approve",
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 409
+    db_session.refresh(revision)
+    assert revision.status == "stale"
