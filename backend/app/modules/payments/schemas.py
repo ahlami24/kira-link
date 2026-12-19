@@ -9,7 +9,7 @@ class ListingFeePlanCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     property_type_id: UUID
-    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    amount: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
     currency: str = Field(default="ETB", pattern=r"^[A-Z]{3}$")
     validity_days: int = Field(gt=0)
 

@@ -29,8 +29,8 @@ class ListingFeePlan(Base):
             name="ck_listing_fee_plans_version_positive",
         ),
         CheckConstraint(
-            "amount > 0",
-            name="ck_listing_fee_plans_amount_positive",
+            "amount >= 0",
+            name="ck_listing_fee_plans_amount_nonnegative",
         ),
         CheckConstraint(
             "validity_days > 0",

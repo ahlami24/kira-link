@@ -63,15 +63,21 @@ def test_listing_fee_plan_can_be_created(db_session):
     assert plan.validity_days == 30
 
 
-@pytest.mark.parametrize("amount", [0, -1])
-def test_listing_fee_plan_rejects_non_positive_amount(
-    db_session,
-    amount,
-):
+def test_listing_fee_plan_accepts_zero_amount(db_session):
     property_type = create_property_type(db_session)
     admin = create_admin(db_session)
 
-    create_plan(db_session, property_type, admin, amount=amount)
+    plan = create_plan(db_session, property_type, admin, amount=0)
+    db_session.commit()
+
+    assert plan.amount == 0
+
+
+def test_listing_fee_plan_rejects_negative_amount(db_session):
+    property_type = create_property_type(db_session)
+    admin = create_admin(db_session)
+
+    create_plan(db_session, property_type, admin, amount=-1)
 
     with pytest.raises(IntegrityError):
         db_session.commit()

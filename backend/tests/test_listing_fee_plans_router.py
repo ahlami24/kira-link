@@ -101,6 +101,27 @@ def test_admin_can_create_listing_fee_plan(client, db_session):
     assert plan.is_active is True
 
 
+def test_admin_can_create_zero_fee_plan(client, db_session):
+    headers = create_admin_headers(db_session)
+    property_type = create_property_type(db_session)
+
+    response = client.post(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        json=fee_plan_payload(property_type, amount="0.00"),
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+    assert Decimal(data["amount"]) == Decimal("0.00")
+    assert data["version"] == 1
+    assert data["is_active"] is True
+
+    plan = db_session.get(ListingFeePlan, UUID(data["id"]))
+    assert plan.amount == Decimal("0.00")
+
+
 def test_creating_new_plan_increments_version_and_deactivates_previous(
     client,
     db_session,
@@ -222,7 +243,6 @@ def test_admin_cannot_create_plan_for_unknown_property_type(
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"amount": "0"},
         {"amount": "-10.00"},
         {"validity_days": 0},
         {"validity_days": -5},
