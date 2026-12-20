@@ -6,10 +6,12 @@ from fastapi import (
     Depends,
     File,
     HTTPException,
+    Query,
     Response,
     UploadFile,
     status,
 )
+from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -37,6 +39,8 @@ from app.modules.payments.schemas import (
     PaymentConfigUpdate,
     PaymentOrderCreate,
     PaymentOrderResponse,
+    PaymentReconciliationResponse,
+    PaymentReconciliationStatus,
 )
 from app.modules.users.models import User
 from app.shared.storage.base import StorageBackend
@@ -210,6 +214,41 @@ def update_payment_config(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="The supplied configuration matches the current settings.",
+        ) from None
+
+
+@router.get(
+    "/admin/payment-reconciliation",
+    response_model=PaymentReconciliationResponse,
+)
+def get_payment_reconciliation(
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+    payment_method_id: UUID | None = None,
+    status_filter: PaymentReconciliationStatus | None = Query(
+        default=None,
+        alias="status",
+    ),
+    created_from: AwareDatetime | None = None,
+    created_before: AwareDatetime | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    try:
+        return service.get_payment_reconciliation(
+            db,
+            payment_method_id=payment_method_id,
+            status=status_filter,
+            created_from=created_from,
+            created_before=created_before,
+            limit=limit,
+            offset=offset,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
         ) from None
 
 

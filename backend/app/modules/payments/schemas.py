@@ -1,5 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import (
@@ -194,3 +195,85 @@ class PaymentAttemptReject(BaseModel):
             raise ValueError("A rejection reason is required.")
 
         return value
+
+
+PaymentReconciliationStatus = Literal["pending", "confirmed", "rejected"]
+
+
+class PaymentReconciliationAttemptResponse(BaseModel):
+    id: UUID
+    payment_order_id: UUID
+    payment_method_id: UUID
+    status: PaymentReconciliationStatus
+    transaction_reference: str
+    claimed_amount: Decimal
+    currency: str
+    payer_name: str | None
+    payer_phone: str
+    created_at: datetime
+
+
+class PaymentReconciliationOrderResponse(BaseModel):
+    id: UUID
+    listing_id: UUID
+    user_id: UUID
+    status: str
+    amount: Decimal
+    currency: str
+    expires_at: datetime
+    created_at: datetime
+
+
+class PaymentReconciliationMethodResponse(BaseModel):
+    id: UUID
+    name: str
+    code: str
+
+
+class PaymentReconciliationVerificationResponse(BaseModel):
+    decision: Literal["confirmed", "rejected"]
+    admin_id: UUID
+    attempt_status_before: str
+    attempt_status_after: str
+    order_status_before: str
+    order_status_after: str
+    verified_amount: Decimal | None
+    amount_mismatch_override: bool
+    reason: str | None
+    decided_at: datetime
+
+
+class PaymentReconciliationRecordResponse(BaseModel):
+    attempt: PaymentReconciliationAttemptResponse
+    order: PaymentReconciliationOrderResponse
+    payment_method: PaymentReconciliationMethodResponse
+    verification: PaymentReconciliationVerificationResponse | None
+
+
+class PaymentReconciliationStatusCounts(BaseModel):
+    pending: int
+    confirmed: int
+    rejected: int
+
+
+class PaymentReconciliationCurrencyTotals(BaseModel):
+    currency: str
+    claimed_amount: Decimal
+    verified_amount: Decimal
+
+
+class PaymentReconciliationSummary(BaseModel):
+    counts_by_status: PaymentReconciliationStatusCounts
+    amounts_by_currency: list[PaymentReconciliationCurrencyTotals]
+
+
+class PaymentReconciliationPagination(BaseModel):
+    limit: int
+    offset: int
+    total: int
+
+
+class PaymentReconciliationResponse(BaseModel):
+    items: list[PaymentReconciliationRecordResponse]
+    pagination: PaymentReconciliationPagination
+    summary: PaymentReconciliationSummary

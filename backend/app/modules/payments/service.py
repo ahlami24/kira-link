@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,18 @@ from app.modules.payments.models import (
     PaymentDecisionAudit,
     PaymentMethod,
     PaymentOrder,
+)
+from app.modules.payments.schemas import (
+    PaymentReconciliationAttemptResponse,
+    PaymentReconciliationCurrencyTotals,
+    PaymentReconciliationMethodResponse,
+    PaymentReconciliationOrderResponse,
+    PaymentReconciliationPagination,
+    PaymentReconciliationRecordResponse,
+    PaymentReconciliationResponse,
+    PaymentReconciliationStatusCounts,
+    PaymentReconciliationSummary,
+    PaymentReconciliationVerificationResponse,
 )
 from app.shared.storage.base import StorageBackend
 
@@ -1019,3 +1031,178 @@ def get_payment_evidence(
         raise PaymentEvidenceNotFoundError from None
 
     return content, media_type
+
+
+def get_payment_reconciliation(
+    db: Session,
+    *,
+    payment_method_id: UUID | None = None,
+    status: str | None = None,
+    created_from: datetime | None = None,
+    created_before: datetime | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> PaymentReconciliationResponse:
+    if status is not None and status not in {"pending", "confirmed", "rejected"}:
+        raise ValueError("Invalid payment attempt status.")
+
+    if not 1 <= limit <= 100:
+        raise ValueError("limit must be between 1 and 100.")
+
+    if offset < 0:
+        raise ValueError("offset must be non-negative.")
+
+    if created_from is not None and created_from.utcoffset() is None:
+        raise ValueError("created_from must include a timezone.")
+
+    if created_before is not None and created_before.utcoffset() is None:
+        raise ValueError("created_before must include a timezone.")
+
+    if (
+        created_from is not None
+        and created_before is not None
+        and created_from > created_before
+    ):
+        raise ValueError("created_from must be before or equal to created_before.")
+
+    filters = []
+
+    if payment_method_id is not None:
+        filters.append(PaymentAttempt.payment_method_id == payment_method_id)
+
+    if status is not None:
+        filters.append(PaymentAttempt.status == status)
+
+    if created_from is not None:
+        filters.append(PaymentAttempt.created_at >= created_from)
+
+    if created_before is not None:
+        filters.append(PaymentAttempt.created_at < created_before)
+
+    aggregate_rows = db.execute(
+        select(
+            PaymentAttempt.currency,
+            func.sum(
+                case((PaymentAttempt.status == "pending", 1), else_=0)
+            ).label("pending_count"),
+            func.sum(
+                case((PaymentAttempt.status == "confirmed", 1), else_=0)
+            ).label("confirmed_count"),
+            func.sum(
+                case((PaymentAttempt.status == "rejected", 1), else_=0)
+            ).label("rejected_count"),
+            func.sum(PaymentAttempt.claimed_amount).label("claimed_amount"),
+            func.coalesce(
+                func.sum(PaymentDecisionAudit.verified_amount),
+                Decimal("0.00"),
+            ).label("verified_amount"),
+        )
+        .select_from(PaymentAttempt)
+        .join(PaymentOrder, PaymentOrder.id == PaymentAttempt.payment_order_id)
+        .join(PaymentMethod, PaymentMethod.id == PaymentAttempt.payment_method_id)
+        .outerjoin(
+            PaymentDecisionAudit,
+            PaymentDecisionAudit.payment_attempt_id == PaymentAttempt.id,
+        )
+        .where(*filters)
+        .group_by(PaymentAttempt.currency)
+        .order_by(PaymentAttempt.currency)
+    ).all()
+
+    status_counts = {
+        "pending": 0,
+        "confirmed": 0,
+        "rejected": 0,
+    }
+    currency_totals = []
+
+    for row in aggregate_rows:
+        status_counts["pending"] += row.pending_count
+        status_counts["confirmed"] += row.confirmed_count
+        status_counts["rejected"] += row.rejected_count
+        currency_totals.append(
+            PaymentReconciliationCurrencyTotals(
+                currency=row.currency,
+                claimed_amount=row.claimed_amount,
+                verified_amount=row.verified_amount,
+            )
+        )
+
+    result_rows = db.execute(
+        select(PaymentAttempt, PaymentOrder, PaymentMethod, PaymentDecisionAudit)
+        .join(PaymentOrder, PaymentOrder.id == PaymentAttempt.payment_order_id)
+        .join(PaymentMethod, PaymentMethod.id == PaymentAttempt.payment_method_id)
+        .outerjoin(
+            PaymentDecisionAudit,
+            PaymentDecisionAudit.payment_attempt_id == PaymentAttempt.id,
+        )
+        .where(*filters)
+        .order_by(PaymentAttempt.created_at.desc(), PaymentAttempt.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+
+    items = []
+
+    for attempt, order, method, audit in result_rows:
+        verification = (
+            PaymentReconciliationVerificationResponse(
+                decision=audit.decision,
+                admin_id=audit.admin_id,
+                attempt_status_before=audit.attempt_status_before,
+                attempt_status_after=audit.attempt_status_after,
+                order_status_before=audit.order_status_before,
+                order_status_after=audit.order_status_after,
+                verified_amount=audit.verified_amount,
+                amount_mismatch_override=audit.amount_mismatch_override,
+                reason=audit.reason,
+                decided_at=audit.created_at,
+            )
+            if audit is not None
+            else None
+        )
+        items.append(
+            PaymentReconciliationRecordResponse(
+                attempt=PaymentReconciliationAttemptResponse(
+                    id=attempt.id,
+                    payment_order_id=attempt.payment_order_id,
+                    payment_method_id=attempt.payment_method_id,
+                    status=attempt.status,
+                    transaction_reference=attempt.transaction_reference,
+                    claimed_amount=attempt.claimed_amount,
+                    currency=attempt.currency,
+                    payer_name=attempt.payer_name,
+                    payer_phone=attempt.payer_phone,
+                    created_at=attempt.created_at,
+                ),
+                order=PaymentReconciliationOrderResponse(
+                    id=order.id,
+                    listing_id=order.listing_id,
+                    user_id=order.user_id,
+                    status=order.status,
+                    amount=order.amount,
+                    currency=order.currency,
+                    expires_at=order.expires_at,
+                    created_at=order.created_at,
+                ),
+                payment_method=PaymentReconciliationMethodResponse(
+                    id=method.id,
+                    name=method.name,
+                    code=method.code,
+                ),
+                verification=verification,
+            )
+        )
+
+    return PaymentReconciliationResponse(
+        items=items,
+        pagination=PaymentReconciliationPagination(
+            limit=limit,
+            offset=offset,
+            total=sum(status_counts.values()),
+        ),
+        summary=PaymentReconciliationSummary(
+            counts_by_status=PaymentReconciliationStatusCounts(**status_counts),
+            amounts_by_currency=currency_totals,
+        ),
+    )
