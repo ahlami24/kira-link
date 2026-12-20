@@ -5,12 +5,14 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_admin
+from app.core.dependencies import get_current_admin, get_current_user
 from app.modules.payments import service
 from app.modules.payments.schemas import (
     ListingFeePlanCreate,
     ListingFeePlanResponse,
     ListingFeePlanStatusUpdate,
+    PaymentOrderCreate,
+    PaymentOrderResponse,
 )
 from app.modules.users.models import User
 
@@ -134,4 +136,64 @@ def update_listing_fee_plan_status(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A listing fee plan conflict occurred.",
+        ) from None
+
+
+@router.post(
+    "/payment-orders",
+    response_model=PaymentOrderResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_payment_order(
+    payload: PaymentOrderCreate,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    try:
+        return service.create_payment_order(
+            db,
+            listing_id=payload.listing_id,
+            user_id=current_user.id,
+        )
+
+    except service.ListingNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from None
+
+    except service.ListingOwnershipError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not own this listing.",
+        ) from None
+
+    except service.ListingNotEligibleError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This listing is not eligible for payment.",
+        ) from None
+
+    except service.PropertyTypeNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Property type not found.",
+        ) from None
+
+    except service.InactivePropertyTypeError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This listing's property type is inactive.",
+        ) from None
+
+    except service.ActiveListingFeePlanNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No active listing fee plan is available.",
+        ) from None
+
+    except service.ZeroFeePlanError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This listing has a zero-fee plan and does not require payment.",
         ) from None

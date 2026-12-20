@@ -31,3 +31,25 @@ class ListingFeePlanResponse(BaseModel):
     validity_days: int
     is_active: bool
     created_at: datetime
+
+
+class PaymentOrderCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    listing_id: UUID
+
+
+class PaymentOrderResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    listing_id: UUID
+    user_id: UUID
+    fee_plan_id: UUID
+    plan_version: int
+    amount: Decimal
+    currency: str
+    validity_days: int
+    status: str
+    expires_at: datetime
+    created_at: datetime
