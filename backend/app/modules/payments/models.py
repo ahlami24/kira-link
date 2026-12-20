@@ -345,3 +345,103 @@ class PaymentAttempt(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class PaymentConfig(Base):
+    __tablename__ = "payment_configs"
+
+    __table_args__ = (
+        CheckConstraint(
+            "id = 1",
+            name="ck_payment_configs_singleton",
+        ),
+        CheckConstraint(
+            "payment_window_hours > 0",
+            name="ck_payment_configs_window_positive",
+        ),
+        CheckConstraint(
+            "max_payment_attempts > 0",
+            name="ck_payment_configs_attempts_positive",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+    payment_window_hours: Mapped[int] = mapped_column(
+        nullable=False,
+        default=24,
+        server_default=text("24"),
+    )
+
+    max_payment_attempts: Mapped[int] = mapped_column(
+        nullable=False,
+        default=3,
+        server_default=text("3"),
+    )
+
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class PaymentConfigAudit(Base):
+    __tablename__ = "payment_config_audits"
+
+    __table_args__ = (
+        CheckConstraint(
+            "payment_window_hours_before > 0 AND payment_window_hours_after > 0",
+            name="ck_payment_config_audits_window_positive",
+        ),
+        CheckConstraint(
+            "max_payment_attempts_before > 0 AND max_payment_attempts_after > 0",
+            name="ck_payment_config_audits_attempts_positive",
+        ),
+        Index("ix_payment_config_audits_changed_at", "changed_at"),
+        Index("ix_payment_config_audits_changed_by", "changed_by"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    payment_window_hours_before: Mapped[int] = mapped_column(
+        nullable=False,
+    )
+
+    payment_window_hours_after: Mapped[int] = mapped_column(
+        nullable=False,
+    )
+
+    max_payment_attempts_before: Mapped[int] = mapped_column(
+        nullable=False,
+    )
+
+    max_payment_attempts_after: Mapped[int] = mapped_column(
+        nullable=False,
+    )
+
+    reason: Mapped[str] = mapped_column(
+        String(1000),
+        nullable=False,
+    )
+
+    changed_by: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
