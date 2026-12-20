@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session
 from app.modules.catalogue.models import PropertyType
 from app.modules.listings.models import Listing
 from app.modules.payments.models import (
+    ContactPackage,
+    ContactPackagePlan,
     ListingFeePlan,
     PaymentAttempt,
     PaymentConfig,
@@ -48,6 +50,18 @@ class ListingFeePlanConflictError(Exception):
 
 
 class ListingFeePlanNotFoundError(Exception):
+    pass
+
+
+class ContactPackageNotFoundError(Exception):
+    pass
+
+
+class ContactPackagePlanNotFoundError(Exception):
+    pass
+
+
+class ContactPackageConflictError(Exception):
     pass
 
 
@@ -424,6 +438,239 @@ def update_listing_fee_plan_status(
     except IntegrityError as exc:
         db.rollback()
         raise ListingFeePlanConflictError from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def create_contact_package(
+    db: Session,
+    *,
+    code: str,
+    display_name: str,
+    display_order: int,
+    admin_id: UUID,
+) -> ContactPackage:
+    try:
+        package = ContactPackage(
+            code=code,
+            display_name=display_name,
+            display_order=display_order,
+            created_by=admin_id,
+        )
+        db.add(package)
+        db.commit()
+        db.refresh(package)
+        return package
+
+    except IntegrityError as exc:
+        db.rollback()
+        raise ContactPackageConflictError from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def list_contact_packages(db: Session) -> list[ContactPackage]:
+    return list(
+        db.scalars(
+            select(ContactPackage).order_by(
+                ContactPackage.display_order,
+                ContactPackage.code,
+            )
+        ).all()
+    )
+
+
+def update_contact_package(
+    db: Session,
+    *,
+    package_id: UUID,
+    display_name: str | None,
+    display_order: int | None,
+) -> ContactPackage:
+    try:
+        package = db.scalar(
+            select(ContactPackage)
+            .where(ContactPackage.id == package_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if package is None:
+            raise ContactPackageNotFoundError
+
+        if display_name is not None:
+            package.display_name = display_name
+        if display_order is not None:
+            package.display_order = display_order
+
+        db.commit()
+        db.refresh(package)
+        return package
+
+    except ContactPackageNotFoundError:
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def list_contact_package_plans(
+    db: Session,
+    *,
+    package_id: UUID,
+) -> list[ContactPackagePlan]:
+    package = db.get(ContactPackage, package_id)
+
+    if package is None:
+        raise ContactPackageNotFoundError
+
+    return list(
+        db.scalars(
+            select(ContactPackagePlan)
+            .where(ContactPackagePlan.package_id == package_id)
+            .order_by(ContactPackagePlan.version.desc())
+        ).all()
+    )
+
+
+def create_contact_package_plan(
+    db: Session,
+    *,
+    package_id: UUID,
+    amount: Decimal,
+    currency: str,
+    contact_slots: int,
+    access_duration_days: int,
+    admin_id: UUID,
+) -> ContactPackagePlan:
+    try:
+        package = db.scalar(
+            select(ContactPackage)
+            .where(ContactPackage.id == package_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if package is None:
+            raise ContactPackageNotFoundError
+
+        latest_version = db.scalar(
+            select(func.max(ContactPackagePlan.version)).where(
+                ContactPackagePlan.package_id == package_id
+            )
+        )
+
+        active_plan = db.scalar(
+            select(ContactPackagePlan)
+            .where(
+                ContactPackagePlan.package_id == package_id,
+                ContactPackagePlan.is_active.is_(True),
+            )
+            .with_for_update()
+        )
+
+        if active_plan is not None:
+            active_plan.is_active = False
+            db.flush()
+
+        plan = ContactPackagePlan(
+            package_id=package.id,
+            version=(latest_version or 0) + 1,
+            amount=amount,
+            currency=currency,
+            contact_slots=contact_slots,
+            access_duration_days=access_duration_days,
+            is_active=True,
+            created_by=admin_id,
+        )
+        db.add(plan)
+        db.commit()
+        db.refresh(plan)
+        return plan
+
+    except ContactPackageNotFoundError:
+        db.rollback()
+        raise
+
+    except IntegrityError as exc:
+        db.rollback()
+        raise ContactPackageConflictError from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def update_contact_package_plan_status(
+    db: Session,
+    *,
+    plan_id: UUID,
+    is_active: bool,
+) -> ContactPackagePlan:
+    try:
+        existing_plan = db.get(ContactPackagePlan, plan_id)
+
+        if existing_plan is None:
+            raise ContactPackagePlanNotFoundError
+
+        package = db.scalar(
+            select(ContactPackage)
+            .where(ContactPackage.id == existing_plan.package_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if package is None:
+            raise ContactPackageNotFoundError
+
+        plan = db.scalar(
+            select(ContactPackagePlan)
+            .where(
+                ContactPackagePlan.id == plan_id,
+                ContactPackagePlan.package_id == package.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if plan is None:
+            raise ContactPackagePlanNotFoundError
+
+        if plan.is_active == is_active:
+            return plan
+
+        if is_active:
+            active_plan = db.scalar(
+                select(ContactPackagePlan)
+                .where(
+                    ContactPackagePlan.package_id == package.id,
+                    ContactPackagePlan.is_active.is_(True),
+                )
+                .with_for_update()
+            )
+
+            if active_plan is not None:
+                active_plan.is_active = False
+                db.flush()
+
+        plan.is_active = is_active
+        db.commit()
+        db.refresh(plan)
+        return plan
+
+    except (ContactPackageNotFoundError, ContactPackagePlanNotFoundError):
+        db.rollback()
+        raise
+
+    except IntegrityError as exc:
+        db.rollback()
+        raise ContactPackageConflictError from exc
 
     except Exception:
         db.rollback()
@@ -1082,15 +1329,15 @@ def get_payment_reconciliation(
     aggregate_rows = db.execute(
         select(
             PaymentAttempt.currency,
-            func.sum(
-                case((PaymentAttempt.status == "pending", 1), else_=0)
-            ).label("pending_count"),
-            func.sum(
-                case((PaymentAttempt.status == "confirmed", 1), else_=0)
-            ).label("confirmed_count"),
-            func.sum(
-                case((PaymentAttempt.status == "rejected", 1), else_=0)
-            ).label("rejected_count"),
+            func.sum(case((PaymentAttempt.status == "pending", 1), else_=0)).label(
+                "pending_count"
+            ),
+            func.sum(case((PaymentAttempt.status == "confirmed", 1), else_=0)).label(
+                "confirmed_count"
+            ),
+            func.sum(case((PaymentAttempt.status == "rejected", 1), else_=0)).label(
+                "rejected_count"
+            ),
             func.sum(PaymentAttempt.claimed_amount).label("claimed_amount"),
             func.coalesce(
                 func.sum(PaymentDecisionAudit.verified_amount),
