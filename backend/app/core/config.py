@@ -18,6 +18,10 @@ class Settings(BaseSettings):
         default=30,
         gt=0,
     )
+    PAYMENT_WINDOW_HOURS: int = Field(
+        default=24,
+        gt=0,
+    )
     # File storage
     STORAGE_PROVIDER: Literal["local", "azure"] = "local"
     LOCAL_STORAGE_PATH: Path = PROJECT_ROOT / "uploads"
