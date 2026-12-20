@@ -445,3 +445,141 @@ class PaymentConfigAudit(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class PaymentDecisionAudit(Base):
+    __tablename__ = "payment_decision_audits"
+
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('confirmed', 'rejected')",
+            name="ck_payment_decision_audits_decision_valid",
+        ),
+        CheckConstraint(
+            "attempt_status_before = 'pending'",
+            name="ck_payment_decision_audits_attempt_before_valid",
+        ),
+        CheckConstraint(
+            "attempt_status_after = decision",
+            name="ck_payment_decision_audits_attempt_after_valid",
+        ),
+        CheckConstraint(
+            "order_status_before = 'payment_submitted'",
+            name="ck_payment_decision_audits_order_before_valid",
+        ),
+        CheckConstraint(
+            "(decision = 'confirmed' AND order_status_after = 'paid') OR "
+            "(decision = 'rejected' AND "
+            "order_status_after IN ('awaiting_payment', 'expired'))",
+            name="ck_payment_decision_audits_order_after_valid",
+        ),
+        CheckConstraint(
+            "verified_amount IS NULL OR verified_amount > 0",
+            name="ck_payment_decision_audits_verified_amount_positive",
+        ),
+        CheckConstraint(
+            "decision != 'confirmed' OR verified_amount IS NOT NULL",
+            name="ck_payment_decision_audits_confirmed_amount_required",
+        ),
+        CheckConstraint(
+            "decision != 'rejected' OR verified_amount IS NULL",
+            name="ck_payment_decision_audits_rejection_amount_null",
+        ),
+        CheckConstraint(
+            "decision != 'rejected' OR "
+            "(reason IS NOT NULL AND length(trim(reason)) > 0)",
+            name="ck_payment_decision_audits_rejection_reason_required",
+        ),
+        CheckConstraint(
+            "amount_mismatch_override = false OR ("
+            "decision = 'confirmed' AND reason IS NOT NULL "
+            "AND length(trim(reason)) > 0"
+            ")",
+            name="ck_payment_decision_audits_override_reason_required",
+        ),
+        UniqueConstraint(
+            "payment_attempt_id",
+            name="uq_payment_decision_audits_attempt",
+        ),
+        Index(
+            "ix_payment_decision_audits_payment_order_id",
+            "payment_order_id",
+        ),
+        Index(
+            "ix_payment_decision_audits_admin_id",
+            "admin_id",
+        ),
+        Index(
+            "ix_payment_decision_audits_created_at",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    payment_attempt_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("payment_attempts.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    payment_order_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("payment_orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    admin_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    decision: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+
+    attempt_status_before: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+
+    attempt_status_after: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+
+    order_status_before: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+    )
+
+    order_status_after: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+    )
+
+    verified_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 2),
+        nullable=True,
+    )
+
+    amount_mismatch_override: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+
+    reason: Mapped[str | None] = mapped_column(
+        String(1000),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )

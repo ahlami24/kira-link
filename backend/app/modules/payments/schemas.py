@@ -157,3 +157,40 @@ class PaymentAttemptResponse(BaseModel):
     payer_phone: str
     status: str
     created_at: datetime
+
+
+class PaymentAttemptConfirm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    verified_amount: Decimal = Field(
+        gt=0,
+        max_digits=12,
+        decimal_places=2,
+    )
+    amount_mismatch_override: StrictBool = False
+    reason: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        value = value.strip()
+        return value or None
+
+
+class PaymentAttemptReject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("A rejection reason is required.")
+
+        return value

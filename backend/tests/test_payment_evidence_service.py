@@ -314,9 +314,7 @@ def test_upload_database_failure_cleans_up_storage(db_session, monkeypatch):
     assert storage.saved == {}
 
 
-def test_upload_refresh_failure_keeps_committed_storage_object(
-    db_session, monkeypatch
-):
+def test_upload_refresh_failure_keeps_committed_storage_object(db_session, monkeypatch):
     user, attempt = create_pending_attempt(db_session)
     storage = FakeStorage()
 

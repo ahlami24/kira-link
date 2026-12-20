@@ -87,8 +87,14 @@ def create_other_user(db_session):
     return user
 
 
-def upload_evidence(client, attempt_id, user, filename="receipt.pdf",
-                    content=None, content_type="application/pdf"):
+def upload_evidence(
+    client,
+    attempt_id,
+    user,
+    filename="receipt.pdf",
+    content=None,
+    content_type="application/pdf",
+):
     if content is None:
         content = create_valid_pdf()
 
@@ -148,9 +154,7 @@ def test_upload_payment_evidence_retrieval(client, db_session, storage):
     assert response.headers["cache-control"] == "private, no-store"
 
 
-def test_other_user_cannot_upload_payment_evidence(
-    client, db_session, storage
-):
+def test_other_user_cannot_upload_payment_evidence(client, db_session, storage):
     owner, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, owner, order, method)
     other_user = create_other_user(db_session)
@@ -165,9 +169,7 @@ def test_other_user_cannot_upload_payment_evidence(
     assert storage.files == {}
 
 
-def test_other_user_cannot_retrieve_payment_evidence(
-    client, db_session, storage
-):
+def test_other_user_cannot_retrieve_payment_evidence(client, db_session, storage):
     owner, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, owner, order, method)
 
@@ -184,9 +186,7 @@ def test_other_user_cannot_retrieve_payment_evidence(
     assert response.status_code == 403
 
 
-def test_unauthenticated_user_cannot_upload_evidence(
-    client, db_session, storage
-):
+def test_unauthenticated_user_cannot_upload_evidence(client, db_session, storage):
     user, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, user, order, method)
 
@@ -205,9 +205,7 @@ def test_unauthenticated_user_cannot_upload_evidence(
     assert storage.files == {}
 
 
-def test_unauthenticated_user_cannot_retrieve_evidence(
-    client, db_session
-):
+def test_unauthenticated_user_cannot_retrieve_evidence(client, db_session):
     user, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, user, order, method)
     upload_response = upload_evidence(client, attempt_id, user)
@@ -221,9 +219,7 @@ def test_unauthenticated_user_cannot_retrieve_evidence(
     assert response.status_code == 401
 
 
-def test_upload_rejects_invalid_pdf_content(
-    client, db_session, storage
-):
+def test_upload_rejects_invalid_pdf_content(client, db_session, storage):
     user, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, user, order, method)
 
@@ -238,9 +234,7 @@ def test_upload_rejects_invalid_pdf_content(
     assert storage.files == {}
 
 
-def test_upload_rejects_unsupported_file_extension(
-    client, db_session, storage
-):
+def test_upload_rejects_unsupported_file_extension(client, db_session, storage):
     user, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, user, order, method)
 
@@ -257,9 +251,7 @@ def test_upload_rejects_unsupported_file_extension(
     assert storage.files == {}
 
 
-def test_upload_rejects_oversized_evidence(
-    client, db_session, storage
-):
+def test_upload_rejects_oversized_evidence(client, db_session, storage):
     user, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, user, order, method)
 
@@ -276,9 +268,7 @@ def test_upload_rejects_oversized_evidence(
     assert storage.files == {}
 
 
-def test_cannot_upload_evidence_twice(
-    client, db_session, storage
-):
+def test_cannot_upload_evidence_twice(client, db_session, storage):
     user, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, user, order, method)
 
@@ -291,9 +281,7 @@ def test_cannot_upload_evidence_twice(
     assert len(storage.files) == 1
 
 
-def test_cannot_upload_evidence_for_non_pending_attempt(
-    client, db_session, storage
-):
+def test_cannot_upload_evidence_for_non_pending_attempt(client, db_session, storage):
     user, order, method = create_payment_dependencies(db_session)
     attempt_id = create_attempt(client, user, order, method)
 

@@ -14,6 +14,7 @@ from app.modules.payments.models import (
     PaymentAttempt,
     PaymentConfig,
     PaymentConfigAudit,
+    PaymentDecisionAudit,
     PaymentMethod,
     PaymentOrder,
 )
@@ -132,8 +133,6 @@ def create_listing_fee_plan(
     admin_id: UUID,
 ) -> ListingFeePlan:
     try:
-        # Lock and refresh the property type to serialize plan creation
-        # and ensure its current active status is checked.
         property_type = db.scalar(
             select(PropertyType)
             .where(PropertyType.id == property_type_id)
@@ -246,8 +245,6 @@ def create_payment_order(
         if existing_order is not None:
             expires_at = existing_order.expires_at
 
-            # SQLite may return naive datetimes even when
-            # timezone=True is configured on the model.
             if expires_at.tzinfo is None:
                 expires_at = expires_at.replace(tzinfo=UTC)
 
@@ -367,8 +364,6 @@ def update_listing_fee_plan_status(
         if plan is None:
             raise ListingFeePlanNotFoundError
 
-        # Lock and refresh the property type to serialize status changes
-        # and ensure its current active status is checked.
         property_type = db.scalar(
             select(PropertyType)
             .where(PropertyType.id == plan.property_type_id)
@@ -379,7 +374,6 @@ def update_listing_fee_plan_status(
         if property_type is None:
             raise PropertyTypeNotFoundError
 
-        # Refresh the plan after acquiring the property-type lock.
         db.refresh(plan)
 
         if plan.is_active == is_active:
@@ -517,7 +511,6 @@ def submit_payment_attempt(
     payer_phone: str,
 ) -> PaymentAttempt:
     try:
-        # Lock the order so concurrent submissions cannot both proceed.
         order = db.scalar(
             select(PaymentOrder)
             .where(PaymentOrder.id == payment_order_id)
@@ -547,7 +540,6 @@ def submit_payment_attempt(
         now = datetime.now(UTC)
         expires_at = order.expires_at
 
-        # SQLite may return naive datetimes even when timezone=True.
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=UTC)
 
@@ -594,8 +586,6 @@ def submit_payment_attempt(
         if len(normalized_phone) > 30:
             raise ValueError("Payer phone must not exceed 30 characters.")
 
-        # Prevent reuse of a transaction reference while another
-        # non-rejected attempt with that method/reference exists.
         existing_reference = db.scalar(
             select(PaymentAttempt.id).where(
                 PaymentAttempt.payment_method_id == payment_method_id,
@@ -665,6 +655,236 @@ def submit_payment_attempt(
         if is_duplicate_reference:
             raise DuplicatePaymentReferenceError from exc
 
+        raise
+
+
+def _get_locked_payment_attempt(
+    db: Session,
+    *,
+    attempt_id: UUID,
+) -> tuple[PaymentAttempt, PaymentOrder]:
+    attempt = db.get(PaymentAttempt, attempt_id)
+
+    if attempt is None:
+        raise PaymentAttemptNotFoundError
+
+    order = db.scalar(
+        select(PaymentOrder)
+        .where(PaymentOrder.id == attempt.payment_order_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+    if order is None:
+        raise PaymentAttemptNotFoundError
+
+    attempt = db.scalar(
+        select(PaymentAttempt)
+        .where(PaymentAttempt.id == attempt_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+    if attempt is None:
+        raise PaymentAttemptNotFoundError
+
+    return attempt, order
+
+
+def confirm_payment_attempt(
+    db: Session,
+    *,
+    attempt_id: UUID,
+    verified_amount: Decimal,
+    admin_id: UUID,
+    amount_mismatch_override: bool = False,
+    reason: str | None = None,
+) -> PaymentAttempt:
+    try:
+        attempt, order = _get_locked_payment_attempt(
+            db,
+            attempt_id=attempt_id,
+        )
+
+        if attempt.status != "pending":
+            raise PaymentAttemptNotPendingError
+
+        if order.status != "payment_submitted":
+            raise PaymentOrderNotPayableError
+
+        if verified_amount <= 0:
+            raise ValueError("Verified amount must be positive.")
+
+        normalized_reason = reason.strip() if reason else None
+        amount_mismatch = verified_amount != order.amount
+
+        if amount_mismatch and not amount_mismatch_override:
+            raise ValueError("Verified amount does not match the payment order amount.")
+
+        if amount_mismatch_override and not normalized_reason:
+            raise ValueError("A reason is required when overriding an amount mismatch.")
+
+        if amount_mismatch_override and not amount_mismatch:
+            raise ValueError(
+                "An amount mismatch override is only valid when amounts differ."
+            )
+
+        listing = db.scalar(
+            select(Listing)
+            .where(Listing.id == order.listing_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if listing is None:
+            raise ListingNotFoundError
+
+        if listing.lifecycle_status != "approved_unpaid":
+            raise ListingNotEligibleError
+
+        now = datetime.now(UTC)
+
+        attempt.status = "confirmed"
+        attempt.verified_amount = verified_amount
+        attempt.verified_by = admin_id
+        attempt.verified_at = now
+        attempt.rejection_reason = None
+
+        order.status = "paid"
+
+        listing.lifecycle_status = "published"
+        listing.expires_at = now + timedelta(days=order.validity_days)
+
+        audit = PaymentDecisionAudit(
+            payment_attempt_id=attempt.id,
+            payment_order_id=order.id,
+            admin_id=admin_id,
+            decision="confirmed",
+            attempt_status_before="pending",
+            attempt_status_after="confirmed",
+            order_status_before="payment_submitted",
+            order_status_after="paid",
+            verified_amount=verified_amount,
+            amount_mismatch_override=amount_mismatch_override,
+            reason=normalized_reason,
+        )
+
+        db.add(audit)
+        db.commit()
+        db.refresh(attempt)
+
+        return attempt
+
+    except (
+        PaymentAttemptNotFoundError,
+        PaymentAttemptNotPendingError,
+        PaymentOrderNotPayableError,
+        ListingNotFoundError,
+        ListingNotEligibleError,
+        ValueError,
+    ):
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def reject_payment_attempt(
+    db: Session,
+    *,
+    attempt_id: UUID,
+    admin_id: UUID,
+    reason: str,
+) -> PaymentAttempt:
+    try:
+        attempt, order = _get_locked_payment_attempt(
+            db,
+            attempt_id=attempt_id,
+        )
+
+        if attempt.status != "pending":
+            raise PaymentAttemptNotPendingError
+
+        if order.status != "payment_submitted":
+            raise PaymentOrderNotPayableError
+
+        normalized_reason = reason.strip() if reason else ""
+
+        if not normalized_reason:
+            raise ValueError("A rejection reason is required.")
+
+        if len(normalized_reason) > 1000:
+            raise ValueError("Rejection reason must not exceed 1000 characters.")
+
+        config = db.scalar(
+            select(PaymentConfig)
+            .where(PaymentConfig.id == 1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if config is None:
+            raise PaymentConfigNotFoundError
+
+        now = datetime.now(UTC)
+        expires_at = order.expires_at
+
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+
+        attempt_count = db.scalar(
+            select(func.count(PaymentAttempt.id)).where(
+                PaymentAttempt.payment_order_id == order.id
+            )
+        )
+
+        attempt.status = "rejected"
+        attempt.rejection_reason = normalized_reason
+        attempt.verified_amount = None
+        attempt.verified_by = admin_id
+        attempt.verified_at = now
+
+        if expires_at <= now or attempt_count >= config.max_payment_attempts:
+            resulting_order_status = "expired"
+        else:
+            resulting_order_status = "awaiting_payment"
+
+        order.status = resulting_order_status
+
+        audit = PaymentDecisionAudit(
+            payment_attempt_id=attempt.id,
+            payment_order_id=order.id,
+            admin_id=admin_id,
+            decision="rejected",
+            attempt_status_before="pending",
+            attempt_status_after="rejected",
+            order_status_before="payment_submitted",
+            order_status_after=resulting_order_status,
+            verified_amount=None,
+            amount_mismatch_override=False,
+            reason=normalized_reason,
+        )
+
+        db.add(audit)
+        db.commit()
+        db.refresh(attempt)
+
+        return attempt
+
+    except (
+        PaymentAttemptNotFoundError,
+        PaymentAttemptNotPendingError,
+        PaymentOrderNotPayableError,
+        PaymentConfigNotFoundError,
+        ValueError,
+    ):
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
         raise
 
 

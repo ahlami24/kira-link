@@ -29,7 +29,9 @@ from app.modules.payments.schemas import (
     ListingFeePlanCreate,
     ListingFeePlanResponse,
     ListingFeePlanStatusUpdate,
+    PaymentAttemptConfirm,
     PaymentAttemptCreate,
+    PaymentAttemptReject,
     PaymentAttemptResponse,
     PaymentConfigResponse,
     PaymentConfigUpdate,
@@ -476,4 +478,86 @@ def get_payment_attempt_evidence(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Payment evidence not found.",
+        ) from None
+
+
+@router.post(
+    "/admin/payment-attempts/{attempt_id}/confirm",
+    response_model=PaymentAttemptResponse,
+)
+def confirm_payment_attempt(
+    attempt_id: UUID,
+    payload: PaymentAttemptConfirm,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    try:
+        return service.confirm_payment_attempt(
+            db,
+            attempt_id=attempt_id,
+            verified_amount=payload.verified_amount,
+            admin_id=admin.id,
+            amount_mismatch_override=payload.amount_mismatch_override,
+            reason=payload.reason,
+        )
+
+    except service.PaymentAttemptNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment attempt not found.",
+        ) from None
+
+    except service.PaymentAttemptNotPendingError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This payment attempt has already been decided.",
+        ) from None
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from None
+
+
+@router.post(
+    "/admin/payment-attempts/{attempt_id}/reject",
+    response_model=PaymentAttemptResponse,
+)
+def reject_payment_attempt(
+    attempt_id: UUID,
+    payload: PaymentAttemptReject,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    try:
+        return service.reject_payment_attempt(
+            db,
+            attempt_id=attempt_id,
+            admin_id=admin.id,
+            reason=payload.reason,
+        )
+
+    except service.PaymentAttemptNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment attempt not found.",
+        ) from None
+
+    except service.PaymentAttemptNotPendingError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This payment attempt has already been decided.",
+        ) from None
+
+    except service.PaymentConfigNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Payment configuration is unavailable.",
+        ) from None
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
         ) from None
