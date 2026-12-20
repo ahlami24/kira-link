@@ -11,6 +11,8 @@ from app.modules.payments.schemas import (
     ListingFeePlanCreate,
     ListingFeePlanResponse,
     ListingFeePlanStatusUpdate,
+    PaymentAttemptCreate,
+    PaymentAttemptResponse,
     PaymentConfigResponse,
     PaymentConfigUpdate,
     PaymentOrderCreate,
@@ -140,6 +142,7 @@ def update_listing_fee_plan_status(
             detail="A listing fee plan conflict occurred.",
         ) from None
 
+
 @router.get(
     "/admin/payment-config",
     response_model=PaymentConfigResponse,
@@ -246,4 +249,94 @@ def create_payment_order(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This listing has a zero-fee plan and does not require payment.",
+        ) from None
+
+
+@router.post(
+    "/payment-orders/{payment_order_id}/attempts",
+    response_model=PaymentAttemptResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_payment_attempt(
+    payment_order_id: UUID,
+    payload: PaymentAttemptCreate,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    try:
+        return service.submit_payment_attempt(
+            db,
+            payment_order_id=payment_order_id,
+            user_id=current_user.id,
+            payment_method_id=payload.payment_method_id,
+            transaction_reference=payload.transaction_reference,
+            claimed_amount=payload.claimed_amount,
+            payer_name=payload.payer_name,
+            payer_phone=payload.payer_phone,
+        )
+
+    except service.PaymentOrderNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment order not found.",
+        ) from None
+
+    except service.PaymentOrderOwnershipError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not own this payment order.",
+        ) from None
+
+    except service.PaymentMethodNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment method not found.",
+        ) from None
+
+    except service.PaymentMethodInactiveError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This payment method is inactive.",
+        ) from None
+
+    except service.PaymentOrderExpiredError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This payment order has expired.",
+        ) from None
+
+    except service.PaymentOrderNotPayableError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This payment order cannot accept payment attempts.",
+        ) from None
+
+    except service.PendingPaymentAttemptExistsError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A pending payment attempt already exists.",
+        ) from None
+
+    except service.PaymentAttemptLimitExceededError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The maximum number of payment attempts has been reached.",
+        ) from None
+
+    except service.DuplicatePaymentReferenceError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This transaction reference has already been submitted.",
+        ) from None
+
+    except service.PaymentConfigNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Payment configuration is unavailable.",
+        ) from None
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
         ) from None

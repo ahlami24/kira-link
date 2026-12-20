@@ -10,8 +10,10 @@ from app.modules.catalogue.models import PropertyType
 from app.modules.listings.models import Listing
 from app.modules.payments.models import (
     ListingFeePlan,
+    PaymentAttempt,
     PaymentConfig,
     PaymentConfigAudit,
+    PaymentMethod,
     PaymentOrder,
 )
 
@@ -57,6 +59,42 @@ class PaymentConfigNotFoundError(Exception):
 
 
 class PaymentConfigNoChangesError(Exception):
+    pass
+
+
+class PaymentOrderNotFoundError(Exception):
+    pass
+
+
+class PaymentOrderOwnershipError(Exception):
+    pass
+
+
+class PaymentOrderExpiredError(Exception):
+    pass
+
+
+class PaymentOrderNotPayableError(Exception):
+    pass
+
+
+class PaymentMethodNotFoundError(Exception):
+    pass
+
+
+class PaymentMethodInactiveError(Exception):
+    pass
+
+
+class PendingPaymentAttemptExistsError(Exception):
+    pass
+
+
+class PaymentAttemptLimitExceededError(Exception):
+    pass
+
+
+class DuplicatePaymentReferenceError(Exception):
     pass
 
 
@@ -231,8 +269,7 @@ def create_payment_order(
             currency=fee_plan.currency,
             validity_days=fee_plan.validity_days,
             status="awaiting_payment",
-            expires_at=now
-            + timedelta(hours=payment_config.payment_window_hours),
+            expires_at=now + timedelta(hours=payment_config.payment_window_hours),
         )
 
         db.add(order)
@@ -441,4 +478,167 @@ def update_payment_config(
 
     except Exception:
         db.rollback()
+        raise
+
+
+def submit_payment_attempt(
+    db: Session,
+    *,
+    payment_order_id: UUID,
+    user_id: UUID,
+    payment_method_id: UUID,
+    transaction_reference: str,
+    claimed_amount: Decimal,
+    payer_name: str | None,
+    payer_phone: str,
+) -> PaymentAttempt:
+    try:
+        # Lock the order so concurrent submissions cannot both proceed.
+        order = db.scalar(
+            select(PaymentOrder)
+            .where(PaymentOrder.id == payment_order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if order is None:
+            raise PaymentOrderNotFoundError
+
+        if order.user_id != user_id:
+            raise PaymentOrderOwnershipError
+
+        pending_attempt = db.scalar(
+            select(PaymentAttempt.id).where(
+                PaymentAttempt.payment_order_id == payment_order_id,
+                PaymentAttempt.status == "pending",
+            )
+        )
+
+        if pending_attempt is not None:
+            raise PendingPaymentAttemptExistsError
+
+        if order.status != "awaiting_payment":
+            raise PaymentOrderNotPayableError
+
+        now = datetime.now(UTC)
+        expires_at = order.expires_at
+
+        # SQLite may return naive datetimes even when timezone=True.
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+
+        if expires_at <= now:
+            raise PaymentOrderExpiredError
+
+        method = db.scalar(
+            select(PaymentMethod).where(PaymentMethod.id == payment_method_id)
+        )
+
+        if method is None:
+            raise PaymentMethodNotFoundError
+
+        if not method.is_active:
+            raise PaymentMethodInactiveError
+
+        config = db.get(PaymentConfig, 1)
+
+        if config is None:
+            raise PaymentConfigNotFoundError
+
+        attempt_count = db.scalar(
+            select(func.count(PaymentAttempt.id)).where(
+                PaymentAttempt.payment_order_id == payment_order_id
+            )
+        )
+
+        if attempt_count >= config.max_payment_attempts:
+            raise PaymentAttemptLimitExceededError
+
+        normalized_reference = transaction_reference.strip().casefold()
+
+        if not normalized_reference:
+            raise ValueError("Transaction reference cannot be blank.")
+
+        if claimed_amount <= 0:
+            raise ValueError("Claimed amount must be positive.")
+
+        normalized_phone = payer_phone.strip()
+
+        if not normalized_phone:
+            raise ValueError("Payer phone is required.")
+
+        if len(normalized_phone) > 30:
+            raise ValueError("Payer phone must not exceed 30 characters.")
+
+        # Prevent reuse of a transaction reference while another
+        # non-rejected attempt with that method/reference exists.
+        existing_reference = db.scalar(
+            select(PaymentAttempt.id).where(
+                PaymentAttempt.payment_method_id == payment_method_id,
+                PaymentAttempt.normalized_reference == normalized_reference,
+                PaymentAttempt.status != "rejected",
+            )
+        )
+
+        if existing_reference is not None:
+            raise DuplicatePaymentReferenceError
+
+        attempt = PaymentAttempt(
+            payment_order_id=order.id,
+            payment_method_id=method.id,
+            transaction_reference=transaction_reference.strip(),
+            normalized_reference=normalized_reference,
+            claimed_amount=claimed_amount,
+            currency=order.currency,
+            payer_name=payer_name.strip() if payer_name else None,
+            payer_phone=normalized_phone,
+            status="pending",
+        )
+
+        db.add(attempt)
+        order.status = "payment_submitted"
+
+        db.commit()
+        db.refresh(attempt)
+
+        return attempt
+
+    except (
+        PaymentOrderNotFoundError,
+        PaymentOrderOwnershipError,
+        PaymentOrderExpiredError,
+        PaymentOrderNotPayableError,
+        PaymentMethodNotFoundError,
+        PaymentMethodInactiveError,
+        PaymentConfigNotFoundError,
+        PendingPaymentAttemptExistsError,
+        PaymentAttemptLimitExceededError,
+        DuplicatePaymentReferenceError,
+        ValueError,
+    ):
+        db.rollback()
+        raise
+
+    except IntegrityError as exc:
+        db.rollback()
+
+        constraint_name = getattr(
+            getattr(exc.orig, "diag", None),
+            "constraint_name",
+            None,
+        )
+        error_message = str(exc.orig)
+
+        is_duplicate_reference = (
+            constraint_name == "uq_payment_attempts_active_reference"
+            or (
+                "UNIQUE constraint failed: "
+                "payment_attempts.payment_method_id, "
+                "payment_attempts.normalized_reference" in error_message
+            )
+        )
+
+        if is_duplicate_reference:
+            raise DuplicatePaymentReferenceError from exc
+
         raise

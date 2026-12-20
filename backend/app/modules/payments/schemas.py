@@ -109,3 +109,51 @@ class PaymentConfigAuditResponse(BaseModel):
     reason: str
     changed_by: UUID
     changed_at: datetime
+
+
+class PaymentAttemptCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    payment_method_id: UUID
+    transaction_reference: str = Field(min_length=1, max_length=255)
+    claimed_amount: Decimal = Field(
+        gt=0,
+        max_digits=12,
+        decimal_places=2,
+    )
+    payer_name: str | None = Field(default=None, max_length=150)
+    payer_phone: str = Field(min_length=1, max_length=30)
+
+    @field_validator("transaction_reference", "payer_phone")
+    @classmethod
+    def strip_and_validate_required_strings(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("This field cannot be blank.")
+
+        return value
+
+    @field_validator("payer_name")
+    @classmethod
+    def normalize_payer_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        value = value.strip()
+        return value or None
+
+
+class PaymentAttemptResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    payment_order_id: UUID
+    payment_method_id: UUID
+    transaction_reference: str
+    claimed_amount: Decimal
+    currency: str
+    payer_name: str | None
+    payer_phone: str
+    status: str
+    created_at: datetime
