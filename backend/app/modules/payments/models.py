@@ -236,3 +236,112 @@ class PaymentMethod(Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
+
+
+class PaymentAttempt(Base):
+    __tablename__ = "payment_attempts"
+
+    __table_args__ = (
+        CheckConstraint(
+            "claimed_amount > 0",
+            name="ck_payment_attempts_claimed_amount_positive",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'confirmed', 'rejected')",
+            name="ck_payment_attempts_status_valid",
+        ),
+        Index(
+            "uq_payment_attempts_active_reference",
+            "payment_method_id",
+            "normalized_reference",
+            unique=True,
+            postgresql_where=text("status != 'rejected'"),
+            sqlite_where=text("status != 'rejected'"),
+        ),
+        Index("ix_payment_attempts_payment_order_id", "payment_order_id"),
+        Index("ix_payment_attempts_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    payment_order_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("payment_orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    payment_method_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("payment_methods.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    transaction_reference: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+    )
+
+    normalized_reference: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+    )
+
+    claimed_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+    )
+
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+    )
+
+    payer_name: Mapped[str | None] = mapped_column(
+        String(150),
+        nullable=True,
+    )
+
+    payer_phone: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+    )
+
+    evidence_storage_key: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="pending",
+        server_default=text("'pending'"),
+    )
+
+    verified_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 2),
+        nullable=True,
+    )
+
+    verified_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    rejection_reason: Mapped[str | None] = mapped_column(
+        String(1000),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
