@@ -98,3 +98,89 @@ class ListingFeePlan(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class PaymentOrder(Base):
+    __tablename__ = "payment_orders"
+
+    __table_args__ = (
+        CheckConstraint(
+            "plan_version > 0",
+            name="ck_payment_orders_plan_version_positive",
+        ),
+        CheckConstraint(
+            "amount > 0",
+            name="ck_payment_orders_amount_positive",
+        ),
+        CheckConstraint(
+            "validity_days > 0",
+            name="ck_payment_orders_validity_positive",
+        ),
+        CheckConstraint(
+            "status IN ("
+            "'awaiting_payment', "
+            "'payment_submitted', "
+            "'paid', "
+            "'cancelled', "
+            "'expired', "
+            "'refunded'"
+            ")",
+            name="ck_payment_orders_status_valid",
+        ),
+        Index("ix_payment_orders_listing_id", "listing_id"),
+        Index("ix_payment_orders_user_id", "user_id"),
+        Index("ix_payment_orders_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    listing_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("listings.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    fee_plan_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("listing_fee_plans.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    plan_version: Mapped[int] = mapped_column(nullable=False)
+
+    amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+    )
+
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+    )
+
+    validity_days: Mapped[int] = mapped_column(nullable=False)
+
+    status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="awaiting_payment",
+        server_default=text("'awaiting_payment'"),
+    )
+
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
