@@ -1,0 +1,309 @@
+from io import BytesIO
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+
+from app.core.database import get_db
+from app.core.dependencies import get_storage_backend
+from app.main import app
+from app.modules.payments.models import PaymentAttempt
+from app.modules.users.models import User
+from tests.test_payment_attempts_router import (
+    auth_headers,
+    create_payment_dependencies,
+)
+
+
+class FakeStorage:
+    def __init__(self):
+        self.files = {}
+
+    def save(self, key: str, content: bytes) -> None:
+        self.files[key] = content
+
+    def read(self, key: str) -> bytes:
+        if key not in self.files:
+            raise FileNotFoundError(key)
+        return self.files[key]
+
+    def delete(self, key: str) -> None:
+        self.files.pop(key, None)
+
+
+@pytest.fixture
+def storage():
+    return FakeStorage()
+
+
+@pytest.fixture
+def client(db_session, storage):
+    def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_storage_backend] = lambda: storage
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+    app.dependency_overrides.clear()
+
+
+def create_valid_pdf():
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+
+    buffer = BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def create_attempt(client, user, order, method):
+    response = client.post(
+        f"/payment-orders/{order.id}/attempts",
+        headers=auth_headers(user),
+        json={
+            "payment_method_id": str(method.id),
+            "transaction_reference": "TEST-RECEIPT-001",
+            "claimed_amount": "100.00",
+            "payer_phone": "+251911000000",
+        },
+    )
+
+    assert response.status_code == 201, response.json()
+    return response.json()["id"]
+
+
+def create_other_user(db_session):
+    user = User(
+        full_name="Other User",
+        phone_number="+251900000002",
+        password_hash="test-password-hash",
+    )
+    db_session.add(user)
+    db_session.flush()
+    return user
+
+
+def upload_evidence(client, attempt_id, user, filename="receipt.pdf",
+                    content=None, content_type="application/pdf"):
+    if content is None:
+        content = create_valid_pdf()
+
+    return client.post(
+        f"/payment-attempts/{attempt_id}/evidence",
+        headers=auth_headers(user),
+        files={
+            "file": (
+                filename,
+                content,
+                content_type,
+            )
+        },
+    )
+
+
+def test_upload_payment_evidence_success(client, db_session, storage):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+    pdf_content = create_valid_pdf()
+
+    response = upload_evidence(
+        client,
+        attempt_id,
+        user,
+        content=pdf_content,
+    )
+
+    assert response.status_code == 201, response.json()
+    assert response.json()["status"] == "pending"
+    assert "evidence_storage_key" not in response.json()
+    assert len(storage.files) == 1
+
+
+def test_upload_payment_evidence_retrieval(client, db_session, storage):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+    pdf_content = create_valid_pdf()
+
+    upload_response = upload_evidence(
+        client,
+        attempt_id,
+        user,
+        content=pdf_content,
+    )
+
+    assert upload_response.status_code == 201
+
+    response = client.get(
+        f"/payment-attempts/{attempt_id}/evidence",
+        headers=auth_headers(user),
+    )
+
+    assert response.status_code == 200
+    assert response.content == pdf_content
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["cache-control"] == "private, no-store"
+
+
+def test_other_user_cannot_upload_payment_evidence(
+    client, db_session, storage
+):
+    owner, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, owner, order, method)
+    other_user = create_other_user(db_session)
+
+    response = upload_evidence(
+        client,
+        attempt_id,
+        other_user,
+    )
+
+    assert response.status_code == 403
+    assert storage.files == {}
+
+
+def test_other_user_cannot_retrieve_payment_evidence(
+    client, db_session, storage
+):
+    owner, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, owner, order, method)
+
+    upload_response = upload_evidence(client, attempt_id, owner)
+    assert upload_response.status_code == 201
+
+    other_user = create_other_user(db_session)
+
+    response = client.get(
+        f"/payment-attempts/{attempt_id}/evidence",
+        headers=auth_headers(other_user),
+    )
+
+    assert response.status_code == 403
+
+
+def test_unauthenticated_user_cannot_upload_evidence(
+    client, db_session, storage
+):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+
+    response = client.post(
+        f"/payment-attempts/{attempt_id}/evidence",
+        files={
+            "file": (
+                "receipt.pdf",
+                create_valid_pdf(),
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 401
+    assert storage.files == {}
+
+
+def test_unauthenticated_user_cannot_retrieve_evidence(
+    client, db_session
+):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+    upload_response = upload_evidence(client, attempt_id, user)
+
+    assert upload_response.status_code == 201
+
+    response = client.get(
+        f"/payment-attempts/{attempt_id}/evidence",
+    )
+
+    assert response.status_code == 401
+
+
+def test_upload_rejects_invalid_pdf_content(
+    client, db_session, storage
+):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+
+    response = upload_evidence(
+        client,
+        attempt_id,
+        user,
+        content=b"This is not a valid PDF file.",
+    )
+
+    assert response.status_code == 422
+    assert storage.files == {}
+
+
+def test_upload_rejects_unsupported_file_extension(
+    client, db_session, storage
+):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+
+    response = upload_evidence(
+        client,
+        attempt_id,
+        user,
+        filename="receipt.txt",
+        content=b"Some text",
+        content_type="text/plain",
+    )
+
+    assert response.status_code == 422
+    assert storage.files == {}
+
+
+def test_upload_rejects_oversized_evidence(
+    client, db_session, storage
+):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+
+    oversized_content = b"x" * (5 * 1024 * 1024 + 1)
+
+    response = upload_evidence(
+        client,
+        attempt_id,
+        user,
+        content=oversized_content,
+    )
+
+    assert response.status_code == 413
+    assert storage.files == {}
+
+
+def test_cannot_upload_evidence_twice(
+    client, db_session, storage
+):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+
+    first_response = upload_evidence(client, attempt_id, user)
+    assert first_response.status_code == 201
+
+    second_response = upload_evidence(client, attempt_id, user)
+
+    assert second_response.status_code == 409
+    assert len(storage.files) == 1
+
+
+def test_cannot_upload_evidence_for_non_pending_attempt(
+    client, db_session, storage
+):
+    user, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, user, order, method)
+
+    attempt = db_session.get(PaymentAttempt, UUID(attempt_id))
+    assert attempt is not None
+
+    attempt.status = "confirmed"
+    db_session.commit()
+
+    response = upload_evidence(client, attempt_id, user)
+
+    assert response.status_code == 409
+    assert storage.files == {}

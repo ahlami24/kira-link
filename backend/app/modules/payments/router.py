@@ -1,12 +1,30 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
-from app.core.dependencies import get_current_admin, get_current_user
+from app.core.dependencies import (
+    get_current_admin,
+    get_current_user,
+    get_storage_backend,
+)
 from app.modules.payments import service
+from app.modules.payments.evidence_validation import (
+    InvalidPaymentEvidenceError,
+    PaymentEvidenceTooLargeError,
+    read_validated_payment_evidence,
+)
 from app.modules.payments.schemas import (
     ListingFeePlanCreate,
     ListingFeePlanResponse,
@@ -19,6 +37,7 @@ from app.modules.payments.schemas import (
     PaymentOrderResponse,
 )
 from app.modules.users.models import User
+from app.shared.storage.base import StorageBackend
 
 router = APIRouter(tags=["Listing Fee Plans"])
 
@@ -339,4 +358,122 @@ def submit_payment_attempt(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
+        ) from None
+
+
+@router.post(
+    "/payment-attempts/{attempt_id}/evidence",
+    response_model=PaymentAttemptResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def upload_payment_attempt_evidence(
+    attempt_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    storage: Annotated[StorageBackend, Depends(get_storage_backend)],
+    file: UploadFile = File(...),
+):
+    try:
+        content = read_validated_payment_evidence(
+            file.file,
+            file.filename or "",
+            settings.MAX_PAYMENT_EVIDENCE_SIZE_BYTES,
+        )
+
+        return service.upload_payment_evidence(
+            db,
+            attempt_id=attempt_id,
+            user_id=current_user.id,
+            filename=file.filename or "",
+            content=content,
+            storage=storage,
+        )
+
+    except service.PaymentAttemptNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment attempt not found.",
+        ) from None
+
+    except service.PaymentAttemptOwnershipError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not own this payment attempt.",
+        ) from None
+
+    except service.PaymentAttemptNotPendingError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Evidence can only be uploaded for pending attempts.",
+        ) from None
+
+    except service.PaymentEvidenceAlreadyExistsError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Evidence has already been uploaded for this attempt.",
+        ) from None
+
+    except PaymentEvidenceTooLargeError:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Payment evidence exceeds the maximum allowed size.",
+        ) from None
+
+    except InvalidPaymentEvidenceError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid payment evidence file.",
+        ) from None
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from None
+
+    finally:
+        file.file.close()
+
+
+@router.get("/payment-attempts/{attempt_id}/evidence")
+def get_payment_attempt_evidence(
+    attempt_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    storage: Annotated[StorageBackend, Depends(get_storage_backend)],
+):
+    try:
+        content, media_type = service.get_payment_evidence(
+            db,
+            attempt_id=attempt_id,
+            user_id=current_user.id,
+            is_admin=current_user.is_admin,
+            storage=storage,
+        )
+
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Content-Disposition": "attachment",
+            },
+        )
+
+    except service.PaymentAttemptNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment attempt not found.",
+        ) from None
+
+    except service.PaymentAttemptOwnershipError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You cannot access this payment evidence.",
+        ) from None
+
+    except service.PaymentEvidenceNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment evidence not found.",
         ) from None

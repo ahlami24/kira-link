@@ -1,6 +1,7 @@
+import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +17,9 @@ from app.modules.payments.models import (
     PaymentMethod,
     PaymentOrder,
 )
+from app.shared.storage.base import StorageBackend
+
+logger = logging.getLogger(__name__)
 
 
 class PropertyTypeNotFoundError(Exception):
@@ -95,6 +99,26 @@ class PaymentAttemptLimitExceededError(Exception):
 
 
 class DuplicatePaymentReferenceError(Exception):
+    pass
+
+
+class PaymentAttemptNotFoundError(Exception):
+    pass
+
+
+class PaymentAttemptOwnershipError(Exception):
+    pass
+
+
+class PaymentAttemptNotPendingError(Exception):
+    pass
+
+
+class PaymentEvidenceAlreadyExistsError(Exception):
+    pass
+
+
+class PaymentEvidenceNotFoundError(Exception):
     pass
 
 
@@ -642,3 +666,136 @@ def submit_payment_attempt(
             raise DuplicatePaymentReferenceError from exc
 
         raise
+
+
+_PAYMENT_EVIDENCE_MEDIA_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+}
+
+
+def upload_payment_evidence(
+    db: Session,
+    *,
+    attempt_id: UUID,
+    user_id: UUID,
+    filename: str,
+    content: bytes,
+    storage: StorageBackend,
+) -> PaymentAttempt:
+    storage_key = None
+    storage_save_attempted = False
+    database_commit_succeeded = False
+
+    try:
+        attempt = db.scalar(
+            select(PaymentAttempt)
+            .where(PaymentAttempt.id == attempt_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if attempt is None:
+            raise PaymentAttemptNotFoundError
+
+        order = db.get(PaymentOrder, attempt.payment_order_id)
+
+        if order is None:
+            raise PaymentAttemptNotFoundError
+
+        if order.user_id != user_id:
+            raise PaymentAttemptOwnershipError
+
+        if attempt.status != "pending":
+            raise PaymentAttemptNotPendingError
+
+        if attempt.evidence_storage_key is not None:
+            raise PaymentEvidenceAlreadyExistsError
+
+        extension = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+        if extension not in _PAYMENT_EVIDENCE_MEDIA_TYPES:
+            raise ValueError("Unsupported payment evidence extension.")
+
+        storage_key = f"payment-evidence/{attempt.id}/{uuid4()}{extension}"
+
+        storage_save_attempted = True
+        storage.save(storage_key, content)
+
+        attempt.evidence_storage_key = storage_key
+
+        db.commit()
+        database_commit_succeeded = True
+        db.refresh(attempt)
+
+        return attempt
+
+    except (
+        PaymentAttemptNotFoundError,
+        PaymentAttemptOwnershipError,
+        PaymentAttemptNotPendingError,
+        PaymentEvidenceAlreadyExistsError,
+    ):
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+
+        if (
+            not database_commit_succeeded
+            and storage_save_attempted
+            and storage_key is not None
+        ):
+            try:
+                storage.delete(storage_key)
+            except Exception:
+                logger.exception(
+                    "Failed to clean up payment evidence storage object %s",
+                    storage_key,
+                )
+
+        raise
+
+
+def get_payment_evidence(
+    db: Session,
+    *,
+    attempt_id: UUID,
+    user_id: UUID,
+    is_admin: bool,
+    storage: StorageBackend,
+) -> tuple[bytes, str]:
+    attempt = db.get(PaymentAttempt, attempt_id)
+
+    if attempt is None:
+        raise PaymentAttemptNotFoundError
+
+    order = db.get(PaymentOrder, attempt.payment_order_id)
+
+    if order is None:
+        raise PaymentAttemptNotFoundError
+
+    if not is_admin and order.user_id != user_id:
+        raise PaymentAttemptOwnershipError
+
+    storage_key = attempt.evidence_storage_key
+
+    if storage_key is None:
+        raise PaymentEvidenceNotFoundError
+
+    extension = "." + storage_key.rsplit(".", 1)[-1].lower()
+    media_type = _PAYMENT_EVIDENCE_MEDIA_TYPES.get(extension)
+
+    if media_type is None:
+        raise PaymentEvidenceNotFoundError
+
+    try:
+        content = storage.read(storage_key)
+    except FileNotFoundError:
+        raise PaymentEvidenceNotFoundError from None
+
+    return content, media_type

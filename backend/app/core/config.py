@@ -30,6 +30,10 @@ class Settings(BaseSettings):
         default=5 * 1024 * 1024,
         gt=0,
     )
+    MAX_PAYMENT_EVIDENCE_SIZE_BYTES: int = Field(
+        default=5 * 1024 * 1024,
+        gt=0,
+    )
     MIN_PHOTOS_PER_LISTING: int = Field(
         default=2,
         gt=0,
