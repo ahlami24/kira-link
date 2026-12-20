@@ -11,6 +11,8 @@ from app.modules.payments.schemas import (
     ListingFeePlanCreate,
     ListingFeePlanResponse,
     ListingFeePlanStatusUpdate,
+    PaymentConfigResponse,
+    PaymentConfigUpdate,
     PaymentOrderCreate,
     PaymentOrderResponse,
 )
@@ -136,6 +138,54 @@ def update_listing_fee_plan_status(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A listing fee plan conflict occurred.",
+        ) from None
+
+@router.get(
+    "/admin/payment-config",
+    response_model=PaymentConfigResponse,
+)
+def get_payment_config(
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    try:
+        return service.get_payment_config(db)
+
+    except service.PaymentConfigNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment configuration not found.",
+        ) from None
+
+
+@router.patch(
+    "/admin/payment-config",
+    response_model=PaymentConfigResponse,
+)
+def update_payment_config(
+    payload: PaymentConfigUpdate,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    try:
+        return service.update_payment_config(
+            db,
+            payment_window_hours=payload.payment_window_hours,
+            max_payment_attempts=payload.max_payment_attempts,
+            reason=payload.reason,
+            admin_id=admin.id,
+        )
+
+    except service.PaymentConfigNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment configuration not found.",
+        ) from None
+
+    except service.PaymentConfigNoChangesError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The supplied configuration matches the current settings.",
         ) from None
 
 

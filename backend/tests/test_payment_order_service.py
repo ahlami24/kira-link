@@ -4,17 +4,21 @@ from decimal import Decimal
 
 import pytest
 
-from app.core.config import settings
 from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing
 from app.modules.locations.models import Area, Neighborhood, Town
-from app.modules.payments.models import ListingFeePlan, PaymentOrder
+from app.modules.payments.models import (
+    ListingFeePlan,
+    PaymentConfig,
+    PaymentOrder,
+)
 from app.modules.payments.service import (
     ActiveListingFeePlanNotFoundError,
     InactivePropertyTypeError,
     ListingNotEligibleError,
     ListingNotFoundError,
     ListingOwnershipError,
+    PaymentConfigNotFoundError,
     ZeroFeePlanError,
     create_payment_order,
 )
@@ -100,6 +104,13 @@ def payment_dependencies(db_session):
     listing = create_listing(db_session, user, property_type)
     listing.lifecycle_status = "approved_unpaid"
 
+    payment_config = PaymentConfig(
+        id=1,
+        payment_window_hours=24,
+        max_payment_attempts=3,
+    )
+    db_session.add(payment_config)
+
     db_session.commit()
 
     return user, plan, listing
@@ -108,10 +119,11 @@ def payment_dependencies(db_session):
 def test_create_payment_order_successfully(
     db_session,
     payment_dependencies,
-    monkeypatch,
 ):
     user, plan, listing = payment_dependencies
-    monkeypatch.setattr(settings, "PAYMENT_WINDOW_HOURS", 12)
+    payment_config = db_session.get(PaymentConfig, 1)
+    payment_config.payment_window_hours = 12
+    db_session.commit()
 
     before = datetime.now(UTC)
 
@@ -315,6 +327,24 @@ def test_create_payment_order_rejects_zero_fee_plan(
     db_session.commit()
 
     with pytest.raises(ZeroFeePlanError):
+        create_payment_order(
+            db_session,
+            listing_id=listing.id,
+            user_id=user.id,
+        )
+
+
+def test_create_payment_order_rejects_missing_payment_config(
+    db_session,
+    payment_dependencies,
+):
+    user, _, listing = payment_dependencies
+
+    payment_config = db_session.get(PaymentConfig, 1)
+    db_session.delete(payment_config)
+    db_session.commit()
+
+    with pytest.raises(PaymentConfigNotFoundError):
         create_payment_order(
             db_session,
             listing_id=listing.id,

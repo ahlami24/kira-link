@@ -11,7 +11,11 @@ from app.main import app
 from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing
 from app.modules.locations.models import Area, Neighborhood, Town
-from app.modules.payments.models import ListingFeePlan, PaymentOrder
+from app.modules.payments.models import (
+    ListingFeePlan,
+    PaymentConfig,
+    PaymentOrder,
+)
 from app.modules.users.models import User
 
 
@@ -69,6 +73,13 @@ def create_payment_dependencies(db_session):
         created_by=user.id,
     )
     db_session.add(plan)
+
+    payment_config = PaymentConfig(
+        id=1,
+        payment_window_hours=24,
+        max_payment_attempts=3,
+    )
+    db_session.add(payment_config)
 
     town = Town(slug="adama")
     db_session.add(town)

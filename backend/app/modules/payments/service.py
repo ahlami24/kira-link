@@ -6,10 +6,14 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.modules.catalogue.models import PropertyType
 from app.modules.listings.models import Listing
-from app.modules.payments.models import ListingFeePlan, PaymentOrder
+from app.modules.payments.models import (
+    ListingFeePlan,
+    PaymentConfig,
+    PaymentConfigAudit,
+    PaymentOrder,
+)
 
 
 class PropertyTypeNotFoundError(Exception):
@@ -45,6 +49,14 @@ class ActiveListingFeePlanNotFoundError(Exception):
 
 
 class ZeroFeePlanError(Exception):
+    pass
+
+
+class PaymentConfigNotFoundError(Exception):
+    pass
+
+
+class PaymentConfigNoChangesError(Exception):
     pass
 
 
@@ -185,6 +197,16 @@ def create_payment_order(
             existing_order.status = "expired"
             db.flush()
 
+        payment_config = db.scalar(
+            select(PaymentConfig)
+            .where(PaymentConfig.id == 1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if payment_config is None:
+            raise PaymentConfigNotFoundError
+
         fee_plan = db.scalar(
             select(ListingFeePlan)
             .where(
@@ -209,7 +231,8 @@ def create_payment_order(
             currency=fee_plan.currency,
             validity_days=fee_plan.validity_days,
             status="awaiting_payment",
-            expires_at=now + timedelta(hours=settings.PAYMENT_WINDOW_HOURS),
+            expires_at=now
+            + timedelta(hours=payment_config.payment_window_hours),
         )
 
         db.add(order)
@@ -226,6 +249,7 @@ def create_payment_order(
         InactivePropertyTypeError,
         ActiveListingFeePlanNotFoundError,
         ZeroFeePlanError,
+        PaymentConfigNotFoundError,
     ):
         db.rollback()
         raise
@@ -333,6 +357,87 @@ def update_listing_fee_plan_status(
     except IntegrityError as exc:
         db.rollback()
         raise ListingFeePlanConflictError from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def get_payment_config(db: Session) -> PaymentConfig:
+    config = db.get(PaymentConfig, 1)
+
+    if config is None:
+        raise PaymentConfigNotFoundError
+
+    return config
+
+
+def update_payment_config(
+    db: Session,
+    *,
+    payment_window_hours: int | None,
+    max_payment_attempts: int | None,
+    reason: str,
+    admin_id: UUID,
+) -> PaymentConfig:
+    try:
+        config = db.scalar(
+            select(PaymentConfig)
+            .where(PaymentConfig.id == 1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if config is None:
+            raise PaymentConfigNotFoundError
+
+        new_window = (
+            payment_window_hours
+            if payment_window_hours is not None
+            else config.payment_window_hours
+        )
+
+        new_attempts = (
+            max_payment_attempts
+            if max_payment_attempts is not None
+            else config.max_payment_attempts
+        )
+
+        if (
+            new_window == config.payment_window_hours
+            and new_attempts == config.max_payment_attempts
+        ):
+            raise PaymentConfigNoChangesError
+
+        if not reason.strip():
+            raise ValueError("A reason is required for configuration changes.")
+
+        audit = PaymentConfigAudit(
+            payment_window_hours_before=config.payment_window_hours,
+            payment_window_hours_after=new_window,
+            max_payment_attempts_before=config.max_payment_attempts,
+            max_payment_attempts_after=new_attempts,
+            reason=reason.strip(),
+            changed_by=admin_id,
+        )
+
+        config.payment_window_hours = new_window
+        config.max_payment_attempts = new_attempts
+        config.updated_by = admin_id
+
+        db.add(audit)
+        db.commit()
+        db.refresh(config)
+
+        return config
+
+    except (
+        PaymentConfigNotFoundError,
+        PaymentConfigNoChangesError,
+        ValueError,
+    ):
+        db.rollback()
+        raise
 
     except Exception:
         db.rollback()

@@ -2,7 +2,15 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 
 class ListingFeePlanCreate(BaseModel):
@@ -53,3 +61,51 @@ class PaymentOrderResponse(BaseModel):
     status: str
     expires_at: datetime
     created_at: datetime
+
+
+class PaymentConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    payment_window_hours: StrictInt | None = Field(default=None, gt=0)
+    max_payment_attempts: StrictInt | None = Field(default=None, gt=0)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("A reason is required.")
+
+        return value
+
+    @model_validator(mode="after")
+    def validate_settings(self):
+        if self.payment_window_hours is None and self.max_payment_attempts is None:
+            raise ValueError("At least one setting must be provided.")
+
+        return self
+
+
+class PaymentConfigResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    payment_window_hours: int
+    max_payment_attempts: int
+    updated_by: UUID | None
+    updated_at: datetime
+
+
+class PaymentConfigAuditResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    payment_window_hours_before: int
+    payment_window_hours_after: int
+    max_payment_attempts_before: int
+    max_payment_attempts_after: int
+    reason: str
+    changed_by: UUID
+    changed_at: datetime
