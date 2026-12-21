@@ -2,6 +2,7 @@ import uuid
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.locations.schemas import (
@@ -64,6 +65,74 @@ def test_create_town_successfully(db_session):
     assert labels["en"] == "Shashamane"
     assert labels["om"] == "Shashamannee"
     assert labels["am"] == "ሻሸመኔ"
+    assert town.primary_language == "om"
+
+
+def test_create_town_with_selected_primary_language(db_session):
+    town = create_town(
+        db_session,
+        TownCreate(
+            slug="adama",
+            primary_language="am",
+            translations=[
+                LocationTranslationCreate(locale="en", label="Adama"),
+            ],
+        ),
+    )
+
+    assert town.primary_language == "am"
+
+
+def test_town_schema_rejects_unsupported_primary_language():
+    with pytest.raises(ValidationError):
+        TownCreate(
+            slug="adama",
+            primary_language="fr",
+            translations=[
+                LocationTranslationCreate(locale="en", label="Adama"),
+            ],
+        )
+
+
+def test_town_database_rejects_unsupported_primary_language(db_session):
+    town = create_town(
+        db_session,
+        TownCreate(
+            slug="shashamane",
+            translations=[
+                LocationTranslationCreate(locale="en", label="Shashamane"),
+            ],
+        ),
+    )
+    town.primary_language = "fr"
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
+
+
+def test_update_town_primary_language_without_replacing_translations(db_session):
+    town = create_town(
+        db_session,
+        TownCreate(
+            slug="shashamane",
+            translations=[
+                LocationTranslationCreate(locale="en", label="Shashamane"),
+            ],
+        ),
+    )
+
+    updated_town = update_town(
+        db_session,
+        town.id,
+        TownUpdate(primary_language="en"),
+    )
+
+    assert updated_town.primary_language == "en"
+    assert [translation.label for translation in updated_town.translations] == [
+        "Shashamane"
+    ]
 
 
 def test_reject_duplicate_town_slug(db_session):

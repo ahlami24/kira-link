@@ -117,13 +117,9 @@ def create_reconciliation_records(db_session):
             created_at=spec["created_at"],
             verified_amount=spec.get("verified_amount"),
             verified_by=admin.id if spec["status"] != "pending" else None,
-            verified_at=(
-                spec["created_at"] if spec["status"] != "pending" else None
-            ),
+            verified_at=(spec["created_at"] if spec["status"] != "pending" else None),
             rejection_reason=(
-                "Could not verify transfer."
-                if spec["status"] == "rejected"
-                else None
+                "Could not verify transfer." if spec["status"] == "rejected" else None
             ),
         )
 

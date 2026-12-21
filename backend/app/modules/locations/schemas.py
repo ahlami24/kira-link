@@ -2,7 +2,7 @@ import re
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SupportedLocale = Literal["en", "om", "am"]
 
@@ -47,6 +47,7 @@ class TownResponse(BaseModel):
 
     id: UUID
     slug: str
+    primary_language: SupportedLocale
     is_active: bool
     translations: list[LocationTranslationResponse]
 
@@ -55,6 +56,7 @@ class TownCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     slug: str = Field(min_length=1, max_length=100)
+    primary_language: SupportedLocale = "om"
     translations: list[LocationTranslationCreate] = Field(min_length=1)
 
     @field_validator("slug")
@@ -82,14 +84,33 @@ class TownCreate(BaseModel):
 class TownUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    translations: list[LocationTranslationCreate] = Field(min_length=1)
+    translations: list[LocationTranslationCreate] | None = Field(
+        default=None,
+        min_length=1,
+    )
+    primary_language: SupportedLocale | None = None
+
+    @model_validator(mode="after")
+    def require_mutable_fields(self) -> "TownUpdate":
+        if not self.model_fields_set:
+            raise ValueError("At least one town field must be provided.")
+        if "translations" in self.model_fields_set and self.translations is None:
+            raise ValueError("Translations cannot be null.")
+        if (
+            "primary_language" in self.model_fields_set
+            and self.primary_language is None
+        ):
+            raise ValueError("Primary language cannot be null.")
+        return self
 
     @field_validator("translations")
     @classmethod
     def check_unique_locales(
         cls,
-        value: list[LocationTranslationCreate],
-    ) -> list[LocationTranslationCreate]:
+        value: list[LocationTranslationCreate] | None,
+    ) -> list[LocationTranslationCreate] | None:
+        if value is None:
+            return None
         return validate_unique_locales(value)
 
 

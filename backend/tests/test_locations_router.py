@@ -2,6 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import get_db
+from app.core.security import create_access_token
 from app.main import app
 from app.modules.locations.models import (
     Area,
@@ -11,6 +12,7 @@ from app.modules.locations.models import (
     Town,
     TownTranslation,
 )
+from app.modules.users.models import User
 
 
 @pytest.fixture
@@ -24,6 +26,18 @@ def client(db_session):
         yield test_client
 
     app.dependency_overrides.clear()
+
+
+def create_auth_headers(db_session, *, is_admin=False):
+    user = User(
+        full_name="Location User",
+        phone_number="+251900000099" if is_admin else "+251900000001",
+        password_hash="test-password-hash",
+        is_admin=is_admin,
+    )
+    db_session.add(user)
+    db_session.commit()
+    return {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
 
 
 def test_list_towns_returns_active_towns(client, db_session):
@@ -105,9 +119,92 @@ def test_list_towns_returns_expected_response_fields(client, db_session):
     assert set(town_data.keys()) == {
         "id",
         "slug",
+        "primary_language",
         "is_active",
         "translations",
     }
+    assert town_data["primary_language"] == "om"
+
+
+def test_admin_can_create_town_with_primary_language(client, db_session):
+    headers = create_auth_headers(db_session, is_admin=True)
+
+    response = client.post(
+        "/locations/admin/towns",
+        headers=headers,
+        json={
+            "slug": "adama",
+            "primary_language": "am",
+            "translations": [{"locale": "en", "label": "Adama"}],
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["primary_language"] == "am"
+
+
+def test_admin_can_update_town_primary_language(client, db_session):
+    town = Town(
+        slug="shashamane",
+        translations=[TownTranslation(locale="en", label="Shashamane")],
+    )
+    db_session.add(town)
+    db_session.commit()
+    headers = create_auth_headers(db_session, is_admin=True)
+
+    response = client.patch(
+        f"/locations/admin/towns/{town.id}",
+        headers=headers,
+        json={"primary_language": "en"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["primary_language"] == "en"
+    assert response.json()["translations"] == [{"locale": "en", "label": "Shashamane"}]
+
+
+@pytest.mark.parametrize("method", ["post", "patch"])
+def test_town_configuration_requires_admin_authorization(
+    client,
+    db_session,
+    method,
+):
+    town = Town(
+        slug="shashamane",
+        translations=[TownTranslation(locale="en", label="Shashamane")],
+    )
+    db_session.add(town)
+    db_session.commit()
+    headers = create_auth_headers(db_session)
+    path = (
+        "/locations/admin/towns"
+        if method == "post"
+        else f"/locations/admin/towns/{town.id}"
+    )
+    payload = (
+        {
+            "slug": "adama",
+            "translations": [{"locale": "en", "label": "Adama"}],
+        }
+        if method == "post"
+        else {"primary_language": "am"}
+    )
+
+    response = getattr(client, method)(path, headers=headers, json=payload)
+
+    assert response.status_code == 403
+
+
+def test_town_creation_requires_authentication(client):
+    response = client.post(
+        "/locations/admin/towns",
+        json={
+            "slug": "adama",
+            "translations": [{"locale": "en", "label": "Adama"}],
+        },
+    )
+
+    assert response.status_code == 401
 
 
 def test_list_neighborhoods_returns_available_neighborhoods(

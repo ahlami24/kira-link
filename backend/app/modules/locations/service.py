@@ -78,6 +78,7 @@ def create_town(
 
     town = Town(
         slug=town_data.slug,
+        primary_language=town_data.primary_language,
         translations=[
             TownTranslation(
                 locale=translation.locale,
@@ -116,18 +117,22 @@ def update_town(
     if town is None:
         raise TownNotFoundError("Town not found.")
 
-    town.translations.clear()
-    db.flush()
+    if town_data.primary_language is not None:
+        town.primary_language = town_data.primary_language
 
-    town.translations.extend(
-        [
-            TownTranslation(
-                locale=translation.locale,
-                label=translation.label,
-            )
-            for translation in town_data.translations
-        ]
-    )
+    if town_data.translations is not None:
+        town.translations.clear()
+        db.flush()
+
+        town.translations.extend(
+            [
+                TownTranslation(
+                    locale=translation.locale,
+                    label=translation.label,
+                )
+                for translation in town_data.translations
+            ]
+        )
 
     try:
         db.commit()

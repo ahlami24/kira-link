@@ -97,7 +97,7 @@ router = APIRouter(
     response_model=list[PublicListingResponse],
 )
 def browse_listings(
-    locale: ListingLocale = Query(default="om"),
+    locale: ListingLocale | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     try:
@@ -379,7 +379,7 @@ def replace_photo(
     response_model=list[PublicListingResponse],
 )
 def browse_recently_rented_listings(
-    locale: ListingLocale = Query(default="om"),
+    locale: ListingLocale | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     try:
@@ -408,7 +408,7 @@ def list_my_listings(
 )
 def get_listing_details(
     listing_id: UUID,
-    locale: ListingLocale = Query(default="om"),
+    locale: ListingLocale | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     try:

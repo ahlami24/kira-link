@@ -96,9 +96,7 @@ def test_unauthenticated_user_cannot_get_payment_reconciliation(
         {"offset": -1},
     ],
 )
-def test_invalid_payment_reconciliation_query_is_rejected(
-    client, db_session, params
-):
+def test_invalid_payment_reconciliation_query_is_rejected(client, db_session, params):
     admin = create_user(db_session, is_admin=True)
 
     response = client.get(

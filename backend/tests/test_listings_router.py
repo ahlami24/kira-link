@@ -1076,6 +1076,102 @@ def test_public_listings_support_english_locale(client, db_session):
     assert data[0]["property_type"]["label"] == "House"
 
 
+def test_public_listing_endpoints_use_town_primary_language_when_locale_omitted(
+    client,
+    db_session,
+):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    area.neighborhood.town.primary_language = "en"
+    listing = create_public_listing(db_session, owner, property_type, area)
+    rented_listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=datetime.now(UTC),
+    )
+    db_session.commit()
+
+    responses = [
+        client.get("/listings"),
+        client.get(f"/listings/{listing.id}"),
+        client.get("/listings/recently-rented"),
+    ]
+
+    for response in responses:
+        assert response.status_code == 200
+        response_data = response.json()
+        item = response_data[0] if isinstance(response_data, list) else response_data
+        assert item["category"]["label"] == "Residential"
+        assert item["property_type"]["label"] == "House"
+
+    assert responses[2].json()[0]["id"] == str(rented_listing.id)
+
+
+def test_public_listing_collections_resolve_default_language_per_town(
+    client,
+    db_session,
+):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    first_listing = create_public_listing(db_session, owner, property_type, area)
+    second_town = Town(
+        slug="adama",
+        primary_language="en",
+        translations=[
+            TownTranslation(locale="om", label="Adaamaa"),
+            TownTranslation(locale="en", label="Adama"),
+        ],
+        neighborhoods=[
+            Neighborhood(
+                slug="basha",
+                translations=[
+                    NeighborhoodTranslation(locale="om", label="Baashaa"),
+                    NeighborhoodTranslation(locale="en", label="Basha"),
+                ],
+                areas=[
+                    Area(
+                        slug="area-02",
+                        translations=[
+                            AreaTranslation(locale="om", label="Naannoo 02"),
+                            AreaTranslation(locale="en", label="Area 02"),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    db_session.add(second_town)
+    db_session.flush()
+    second_area = second_town.neighborhoods[0].areas[0]
+    second_listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        second_area,
+    )
+    db_session.commit()
+
+    response = client.get("/listings")
+
+    assert response.status_code == 200
+    listings_by_id = {item["id"]: item for item in response.json()}
+    assert listings_by_id[str(first_listing.id)]["category"]["label"] == (
+        "Mana jireenyaa"
+    )
+    assert listings_by_id[str(second_listing.id)]["category"]["label"] == (
+        "Residential"
+    )
+    assert listings_by_id[str(first_listing.id)]["location"]["town"]["label"] == (
+        "Shashamane"
+    )
+    assert listings_by_id[str(second_listing.id)]["location"]["town"]["label"] == (
+        "Adama"
+    )
+
+
 def test_public_listing_details_are_available_anonymously(
     client,
     db_session,

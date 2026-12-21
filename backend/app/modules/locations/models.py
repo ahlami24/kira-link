@@ -25,7 +25,13 @@ _LABEL_NOT_EMPTY_CHECK = (
 class Town(Base):
     __tablename__ = "towns"
 
-    __table_args__ = (UniqueConstraint("slug", name="uq_towns_slug"),)
+    __table_args__ = (
+        UniqueConstraint("slug", name="uq_towns_slug"),
+        CheckConstraint(
+            "primary_language IN ('om', 'am', 'en')",
+            name="ck_towns_primary_language_valid",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -36,6 +42,13 @@ class Town(Base):
     slug: Mapped[str] = mapped_column(
         String(100),
         nullable=False,
+    )
+
+    primary_language: Mapped[str] = mapped_column(
+        String(2),
+        nullable=False,
+        default="om",
+        server_default=text("'om'"),
     )
 
     is_active: Mapped[bool] = mapped_column(

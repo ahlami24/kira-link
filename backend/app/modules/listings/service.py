@@ -809,7 +809,7 @@ def get_listing_photo(
 
 def resolve_translation(
     translations: list,
-    requested_locale: ListingLocale,
+    requested_locale: str,
 ) -> str:
     priority = list(dict.fromkeys([requested_locale, "om", "en", "am"]))
 
@@ -1206,7 +1206,7 @@ def _get_public_listing_photos(
 
 def _build_public_listing(
     row,
-    locale: ListingLocale,
+    locale: str,
     photos: list[ListingPhoto],
 ) -> PublicListingResponse:
     (
@@ -1293,7 +1293,7 @@ def _public_listing_visibility_condition(now: datetime):
 
 def get_public_listings(
     db: Session,
-    locale: ListingLocale,
+    locale: ListingLocale | None = None,
 ) -> list[PublicListingResponse]:
     now = datetime.now(UTC)
 
@@ -1312,7 +1312,7 @@ def get_public_listings(
     return [
         _build_public_listing(
             row,
-            locale,
+            locale or row[5].primary_language,
             photos_by_listing_id[row[0].id],
         )
         for row in rows
@@ -1322,7 +1322,7 @@ def get_public_listings(
 def get_public_listing(
     db: Session,
     listing_id: UUID,
-    locale: ListingLocale,
+    locale: ListingLocale | None = None,
 ) -> PublicListingResponse | None:
     now = datetime.now(UTC)
 
@@ -1340,14 +1340,14 @@ def get_public_listing(
 
     return _build_public_listing(
         row,
-        locale,
+        locale or row[5].primary_language,
         photos_by_listing_id[row[0].id],
     )
 
 
 def get_recently_rented_listings(
     db: Session,
-    locale: ListingLocale,
+    locale: ListingLocale | None = None,
 ) -> list[PublicListingResponse]:
     now = datetime.now(UTC)
 
@@ -1366,7 +1366,7 @@ def get_recently_rented_listings(
     return [
         _build_public_listing(
             row,
-            locale,
+            locale or row[5].primary_language,
             photos_by_listing_id[row[0].id],
         )
         for row in rows
