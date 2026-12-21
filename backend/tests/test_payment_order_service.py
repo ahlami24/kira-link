@@ -90,7 +90,7 @@ def create_listing(db_session, user, property_type):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("5000.00"),
+        rent_amount=Decimal("5000.00"),
         description="Test listing",
     )
     db_session.add(listing)

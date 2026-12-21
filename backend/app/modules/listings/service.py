@@ -109,12 +109,16 @@ class InvalidListingRevisionReviewReasonError(Exception):
 LISTING_REVISION_FIELDS = (
     "property_type_id",
     "area_id",
-    "monthly_rent",
+    "title",
+    "description_locale",
+    "rent_amount",
+    "rent_period",
     "size_sqm",
     "seating_capacity",
     "description",
     "location_detail",
 )
+LISTING_SNAPSHOT_SCHEMA_VERSION = 2
 
 
 def _listing_snapshot(listing: Listing) -> dict[str, str | int | None]:
@@ -123,14 +127,25 @@ def _listing_snapshot(listing: Listing) -> dict[str, str | int | None]:
         value = getattr(listing, field)
         if isinstance(value, UUID):
             value = str(value)
-        elif value is not None and field in {"monthly_rent", "size_sqm"}:
+        elif value is not None and field in {"rent_amount", "size_sqm"}:
             value = str(value)
         snapshot[field] = value
     return snapshot
 
 
 def _validate_listing_snapshot(db: Session, snapshot: dict) -> ListingCreate:
-    listing_data = ListingCreate(**snapshot)
+    normalized_snapshot = snapshot.copy()
+    if "rent_amount" not in normalized_snapshot:
+        normalized_snapshot["rent_amount"] = normalized_snapshot.get("monthly_rent")
+        normalized_snapshot["rent_period"] = "monthly"
+    normalized_snapshot.pop("monthly_rent", None)
+    if "title" not in normalized_snapshot:
+        normalized_snapshot["title"] = (
+            normalized_snapshot.get("description", "").strip()[:255]
+            or "Untitled listing"
+        )
+    normalized_snapshot.setdefault("description_locale", "om")
+    listing_data = ListingCreate(**normalized_snapshot)
     property_type = _get_active_property_type(db, listing_data.property_type_id)
     _get_active_area(db, listing_data.area_id)
 
@@ -268,7 +283,14 @@ def create_listing_revision(
                 raise ListingRevisionStateConflictError(
                     "Only rejected revisions can be used as a correction."
                 )
-            proposed_snapshot = rejected_revision.proposed_snapshot.copy()
+            validated_proposal = _validate_listing_snapshot(
+                db,
+                rejected_revision.proposed_snapshot,
+            )
+            proposed_snapshot = {
+                field: (str(value) if isinstance(value, (UUID, Decimal)) else value)
+                for field, value in validated_proposal.model_dump().items()
+            }
             supersedes_revision_id = rejected_revision.id
 
         revision = ListingRevision(
@@ -278,6 +300,7 @@ def create_listing_revision(
             supersedes_revision_id=supersedes_revision_id,
             status="draft",
             base_listing_version=listing.content_version,
+            snapshot_schema_version=LISTING_SNAPSHOT_SCHEMA_VERSION,
             base_snapshot=base_snapshot,
             proposed_snapshot=proposed_snapshot,
         )
@@ -331,6 +354,7 @@ def update_listing_revision(
             field: (str(value) if isinstance(value, (UUID, Decimal)) else value)
             for field, value in validated.model_dump().items()
         }
+        revision.snapshot_schema_version = LISTING_SNAPSHOT_SCHEMA_VERSION
         db.commit()
         db.refresh(revision)
         return revision
@@ -363,6 +387,7 @@ def submit_listing_revision(
             field: (str(value) if isinstance(value, (UUID, Decimal)) else value)
             for field, value in validated.model_dump().items()
         }
+        revision.snapshot_schema_version = LISTING_SNAPSHOT_SCHEMA_VERSION
         revision.status = "pending_review"
         revision.submitted_at = datetime.now(UTC)
         db.commit()
@@ -841,7 +866,10 @@ def create_listing(
         owner_id=owner_id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=listing_data.monthly_rent,
+        title=listing_data.title,
+        description_locale=listing_data.description_locale,
+        rent_amount=listing_data.rent_amount,
+        rent_period=listing_data.rent_period,
         size_sqm=listing_data.size_sqm,
         seating_capacity=listing_data.seating_capacity,
         description=listing_data.description,
@@ -961,6 +989,7 @@ def update_listing(
                     created_by_id=owner_id,
                     status="applied",
                     base_listing_version=base_version,
+                    snapshot_schema_version=LISTING_SNAPSHOT_SCHEMA_VERSION,
                     base_snapshot=base_snapshot,
                     proposed_snapshot=_listing_snapshot(listing),
                 )
@@ -1220,7 +1249,10 @@ def _build_public_listing(
 
     return PublicListingResponse(
         id=listing.id,
-        monthly_rent=listing.monthly_rent,
+        title=listing.title,
+        description_locale=listing.description_locale,
+        rent_amount=listing.rent_amount,
+        rent_period=listing.rent_period,
         size_sqm=listing.size_sqm,
         seating_capacity=listing.seating_capacity,
         description=listing.description,

@@ -125,7 +125,10 @@ def create_listing_data(property_type, area, **overrides):
     data = {
         "property_type_id": property_type.id,
         "area_id": area.id,
-        "monthly_rent": Decimal("15000.00"),
+        "title": "Spacious property",
+        "description_locale": "en",
+        "rent_amount": Decimal("15000.00"),
+        "rent_period": "monthly",
         "description": "Spacious property.",
     }
 
@@ -196,7 +199,10 @@ def test_create_listing_successfully(db_session):
     assert listing.owner_id == user.id
     assert listing.property_type_id == property_type.id
     assert listing.area_id == area.id
-    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.title == "Spacious property"
+    assert listing.description_locale == "en"
+    assert listing.rent_amount == Decimal("15000.00")
+    assert listing.rent_period == "monthly"
     assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
 
@@ -214,16 +220,27 @@ def test_update_listing_applies_partial_updates(db_session):
         listing.id,
         owner.id,
         ListingUpdate(
-            monthly_rent=Decimal("18000.00"),
+            title="Updated title",
+            description_locale="am",
+            rent_amount=Decimal("18000.00"),
+            rent_period="weekly",
             location_detail="  Near the park  ",
         ),
     )
 
-    assert updated.monthly_rent == Decimal("18000.00")
+    assert updated.title == "Updated title"
+    assert updated.description_locale == "am"
+    assert updated.rent_amount == Decimal("18000.00")
+    assert updated.rent_period == "weekly"
     assert updated.location_detail == "Near the park"
     assert updated.description == "Spacious property."
     assert updated.property_type_id == property_type.id
     assert updated.area_id == area.id
+    revision = db_session.scalar(select(ListingRevision))
+    assert revision is not None
+    assert revision.proposed_snapshot["title"] == "Updated title"
+    assert revision.proposed_snapshot["description_locale"] == "am"
+    assert revision.proposed_snapshot["rent_period"] == "weekly"
 
 
 def test_update_listing_hides_unknown_and_other_owner_listings(db_session):
@@ -637,7 +654,10 @@ def test_create_listing_revision_captures_json_safe_snapshots(
     expected_snapshot = {
         "property_type_id": str(property_type.id),
         "area_id": str(area.id),
-        "monthly_rent": "15000.00",
+        "title": "Spacious property",
+        "description_locale": "en",
+        "rent_amount": "15000.00",
+        "rent_period": "monthly",
         "size_sqm": "90.50",
         "seating_capacity": None,
         "description": "Spacious property.",
@@ -692,7 +712,10 @@ def test_create_listing_revision_preserves_correction_lineage(db_session):
         base_snapshot={
             "property_type_id": str(listing.property_type_id),
             "area_id": str(listing.area_id),
-            "monthly_rent": "15000.00",
+            "title": "Spacious property",
+            "description_locale": "om",
+            "rent_amount": "15000.00",
+            "rent_period": "monthly",
             "size_sqm": None,
             "seating_capacity": None,
             "description": "Spacious property.",
@@ -701,7 +724,10 @@ def test_create_listing_revision_preserves_correction_lineage(db_session):
         proposed_snapshot={
             "property_type_id": str(listing.property_type_id),
             "area_id": str(listing.area_id),
-            "monthly_rent": "17500.00",
+            "title": "Proposed description.",
+            "description_locale": "om",
+            "rent_amount": "17500.00",
+            "rent_period": "monthly",
             "size_sqm": None,
             "seating_capacity": None,
             "description": "Proposed description.",
@@ -729,7 +755,7 @@ def test_create_listing_revision_preserves_correction_lineage(db_session):
 
     assert correction.revision_number == 2
     assert correction.supersedes_revision_id == rejected_revision.id
-    assert correction.base_snapshot["monthly_rent"] == "15000.00"
+    assert correction.base_snapshot["rent_amount"] == "15000.00"
     assert correction.proposed_snapshot == original_proposal
     assert db_session.get(ListingRevision, rejected_revision.id).status == "rejected"
     assert db_session.get(ListingRevisionReview, rejected_review.id) is not None
@@ -788,7 +814,10 @@ def _listing_snapshot_for_test(listing):
     return {
         "property_type_id": str(listing.property_type_id),
         "area_id": str(listing.area_id),
-        "monthly_rent": str(listing.monthly_rent),
+        "title": listing.title,
+        "description_locale": listing.description_locale,
+        "rent_amount": str(listing.rent_amount),
+        "rent_period": listing.rent_period,
         "size_sqm": None if listing.size_sqm is None else str(listing.size_sqm),
         "seating_capacity": listing.seating_capacity,
         "description": listing.description,
@@ -808,16 +837,16 @@ def test_update_listing_revision_merges_partial_data_without_live_changes(
         owner.id,
         revision.id,
         ListingUpdate(
-            monthly_rent=Decimal("18000.00"),
+            rent_amount=Decimal("18000.00"),
             location_detail="  Near the park  ",
         ),
     )
 
-    assert updated.proposed_snapshot["monthly_rent"] == "18000.00"
+    assert updated.proposed_snapshot["rent_amount"] == "18000.00"
     assert updated.proposed_snapshot["location_detail"] == "Near the park"
     assert updated.proposed_snapshot["description"] == "Spacious property."
     db_session.refresh(listing)
-    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.rent_amount == Decimal("15000.00")
     assert listing.location_detail is None
     assert listing.content_version == 1
 
@@ -1014,7 +1043,7 @@ def test_approve_listing_revision_applies_only_revision_fields(db_session):
         owner.id,
         revision.id,
         ListingUpdate(
-            monthly_rent=Decimal("22000.00"),
+            rent_amount=Decimal("22000.00"),
             size_sqm=Decimal("110.25"),
             description="Revised property.",
             location_detail="Near the park",
@@ -1413,7 +1442,10 @@ def test_create_listing_rejects_nonexistent_property_type(db_session):
     data = ListingCreate(
         property_type_id=uuid.uuid4(),
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        title="Spacious property",
+        description_locale="en",
+        rent_amount=Decimal("15000.00"),
+        rent_period="monthly",
         description="Spacious property.",
     )
 
@@ -1427,7 +1459,10 @@ def test_create_listing_rejects_nonexistent_area(db_session):
     data = ListingCreate(
         property_type_id=property_type.id,
         area_id=uuid.uuid4(),
-        monthly_rent=Decimal("15000.00"),
+        title="Spacious property",
+        description_locale="en",
+        rent_amount=Decimal("15000.00"),
+        rent_period="monthly",
         description="Spacious property.",
     )
 
@@ -1537,7 +1572,7 @@ def create_public_listing(
         "owner_id": user.id,
         "property_type_id": property_type.id,
         "area_id": area.id,
-        "monthly_rent": Decimal("15000.00"),
+        "rent_amount": Decimal("15000.00"),
         "description": "Spacious property.",
         "lifecycle_status": "published",
         "availability_status": "available",
@@ -1864,7 +1899,7 @@ def test_get_public_listing_returns_public_details(db_session):
 
     assert result is not None
     assert result.id == listing.id
-    assert result.monthly_rent == Decimal("15000.00")
+    assert result.rent_amount == Decimal("15000.00")
     assert [photo.id for photo in result.photos] == [photo.id for photo in photos]
     assert [photo.url for photo in result.photos] == [
         f"/listings/{listing.id}/photos/{photo.id}/file" for photo in photos

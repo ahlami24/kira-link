@@ -160,7 +160,10 @@ def listing_payload(property_type, area, **overrides):
     payload = {
         "property_type_id": str(property_type.id),
         "area_id": str(area.id),
-        "monthly_rent": "15000.00",
+        "title": "Spacious property",
+        "description_locale": "en",
+        "rent_amount": "15000.00",
+        "rent_period": "monthly",
         "description": "Spacious property.",
     }
     payload.update(overrides)
@@ -219,7 +222,10 @@ def test_create_listing_successfully(client, db_session):
 
     assert data["property_type_id"] == str(property_type.id)
     assert data["area_id"] == str(area.id)
-    assert Decimal(data["monthly_rent"]) == Decimal("15000.00")
+    assert data["title"] == "Spacious property"
+    assert data["description_locale"] == "en"
+    assert Decimal(data["rent_amount"]) == Decimal("15000.00")
+    assert data["rent_period"] == "monthly"
     assert Decimal(data["size_sqm"]) == Decimal("120.50")
     assert data["location_detail"] == "Near the main road"
     assert data["description"] == "Spacious property."
@@ -297,7 +303,10 @@ def test_owner_can_update_every_supported_listing_field(client, db_session):
         json={
             "property_type_id": str(alternate_property_type.id),
             "area_id": str(alternate_area.id),
-            "monthly_rent": "22500.00",
+            "title": "Updated hall",
+            "description_locale": "am",
+            "rent_amount": "22500.00",
+            "rent_period": "yearly",
             "size_sqm": "145.50",
             "seating_capacity": 180,
             "description": "  Updated hall description.  ",
@@ -309,7 +318,10 @@ def test_owner_can_update_every_supported_listing_field(client, db_session):
     data = response.json()
     assert data["property_type_id"] == str(alternate_property_type.id)
     assert data["area_id"] == str(alternate_area.id)
-    assert Decimal(data["monthly_rent"]) == Decimal("22500.00")
+    assert data["title"] == "Updated hall"
+    assert data["description_locale"] == "am"
+    assert Decimal(data["rent_amount"]) == Decimal("22500.00")
+    assert data["rent_period"] == "yearly"
     assert Decimal(data["size_sqm"]) == Decimal("145.50")
     assert data["seating_capacity"] == 180
     assert data["description"] == "Updated hall description."
@@ -341,7 +353,7 @@ def test_owner_can_clear_optional_listing_fields(client, db_session):
         "id": str(listing.id),
         "property_type_id": str(listing.property_type_id),
         "area_id": str(listing.area_id),
-        "monthly_rent": "15000.00",
+        "rent_amount": "15000.00",
         "description": "Spacious property.",
         "lifecycle_status": "draft",
         "availability_status": "available",
@@ -372,7 +384,7 @@ def test_owner_can_clear_optional_listing_fields(client, db_session):
     assert str(listing.id) == unchanged_fields["id"]
     assert str(listing.property_type_id) == unchanged_fields["property_type_id"]
     assert str(listing.area_id) == unchanged_fields["area_id"]
-    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.rent_amount == Decimal("15000.00")
     assert listing.description == unchanged_fields["description"]
     assert listing.lifecycle_status == unchanged_fields["lifecycle_status"]
     assert listing.availability_status == unchanged_fields["availability_status"]
@@ -399,11 +411,11 @@ def test_owner_can_update_draft_and_rejected_listings(
     response = client.patch(
         f"/listings/{listing.id}",
         headers=headers,
-        json={"monthly_rent": "17500.00"},
+        json={"rent_amount": "17500.00"},
     )
 
     assert response.status_code == 200
-    assert Decimal(response.json()["monthly_rent"]) == Decimal("17500.00")
+    assert Decimal(response.json()["rent_amount"]) == Decimal("17500.00")
 
 
 def test_editing_rejected_listing_returns_latest_rejection_reason(
@@ -622,8 +634,8 @@ def test_update_listing_rejects_seating_capacity_for_non_halls(
         {},
         {"description": "  "},
         {"description": None},
-        {"monthly_rent": None},
-        {"monthly_rent": "0"},
+        {"rent_amount": None},
+        {"rent_amount": "0"},
         {"size_sqm": "0"},
     ],
 )
@@ -1000,7 +1012,10 @@ def create_public_listing(
         "owner_id": owner.id,
         "property_type_id": property_type.id,
         "area_id": area.id,
-        "monthly_rent": Decimal("15000.00"),
+        "title": "Spacious property",
+        "description_locale": "en",
+        "rent_amount": Decimal("15000.00"),
+        "rent_period": "monthly",
         "size_sqm": Decimal("120.50"),
         "description": "Spacious property.",
         "location_detail": "Near the main road",
@@ -1198,7 +1213,10 @@ def test_public_listing_details_are_available_anonymously(
     data = response.json()
 
     assert data["id"] == str(listing.id)
-    assert Decimal(data["monthly_rent"]) == Decimal("15000.00")
+    assert data["title"] == listing.title
+    assert data["description_locale"] == listing.description_locale
+    assert Decimal(data["rent_amount"]) == Decimal("15000.00")
+    assert data["rent_period"] == listing.rent_period
     assert data["location_detail"] == "Near the main road"
     assert data["photos"] == [
         {
@@ -1877,18 +1895,18 @@ def test_owner_can_update_draft_listing_revision(client, db_session):
     update_response = client.patch(
         f"/listings/{listing.id}/revisions/{revision_id}",
         headers=owner_headers,
-        json={"monthly_rent": "18000.00"},
+        json={"rent_amount": "18000.00"},
     )
 
     assert update_response.status_code == 200
     data = update_response.json()
 
     assert data["status"] == "draft"
-    assert data["proposed_snapshot"]["monthly_rent"] == "18000.00"
+    assert data["proposed_snapshot"]["rent_amount"] == "18000.00"
 
     # The live listing must remain unchanged.
     db_session.refresh(listing)
-    assert str(listing.monthly_rent) == "15000.00"
+    assert str(listing.rent_amount) == "15000.00"
 
 
 def test_non_owner_cannot_update_listing_revision(
@@ -1938,7 +1956,7 @@ def test_non_owner_cannot_update_listing_revision(
     # A different owner attempts to update that revision.
     response = client.patch(
         f"/listings/{listing.id}/revisions/{revision_id}",
-        json={"monthly_rent": "18000.00"},
+        json={"rent_amount": "18000.00"},
         headers=other_owner_headers,
     )
 
@@ -1946,7 +1964,7 @@ def test_non_owner_cannot_update_listing_revision(
 
     # Verify the live listing remains unchanged.
     db_session.refresh(listing)
-    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.rent_amount == Decimal("15000.00")
 
 
 def test_owner_cannot_update_pending_revision(
@@ -1995,7 +2013,7 @@ def test_owner_cannot_update_pending_revision(
 
     response = client.patch(
         f"/listings/{listing.id}/revisions/{revision_id}",
-        json={"monthly_rent": "18000.00"},
+        json={"rent_amount": "18000.00"},
         headers=owner_headers,
     )
 
@@ -2038,7 +2056,7 @@ def test_owner_can_submit_listing_revision(
 
     update_response = client.patch(
         f"/listings/{listing.id}/revisions/{revision_id}",
-        json={"monthly_rent": "18000.00"},
+        json={"rent_amount": "18000.00"},
         headers=owner_headers,
     )
     assert update_response.status_code == 200
@@ -2052,7 +2070,7 @@ def test_owner_can_submit_listing_revision(
     assert submit_response.json()["status"] == "pending_review"
 
     db_session.refresh(listing)
-    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.rent_amount == Decimal("15000.00")
 
 
 def test_non_owner_cannot_submit_listing_revision(
@@ -2269,14 +2287,14 @@ def test_owner_gets_listing_revision_history_newest_first(
 
     first_update = client.patch(
         f"/listings/{listing.id}",
-        json={"monthly_rent": "16000.00"},
+        json={"rent_amount": "16000.00"},
         headers=owner_headers,
     )
     assert first_update.status_code == 200
 
     second_update = client.patch(
         f"/listings/{listing.id}",
-        json={"monthly_rent": "17000.00"},
+        json={"rent_amount": "17000.00"},
         headers=owner_headers,
     )
     assert second_update.status_code == 200
@@ -2333,7 +2351,7 @@ def test_admin_can_get_pending_listing_revisions(
 
     update_response = client.patch(
         f"/listings/{listing.id}/revisions/{revision_id}",
-        json={"monthly_rent": "18000.00"},
+        json={"rent_amount": "18000.00"},
         headers=owner_headers,
     )
     assert update_response.status_code == 200
@@ -2360,8 +2378,8 @@ def test_admin_can_get_pending_listing_revisions(
     assert revision["revision_number"] == 1
     assert revision["status"] == "pending_review"
     assert revision["owner"]["id"] == str(owner.id)
-    assert Decimal(revision["current_snapshot"]["monthly_rent"]) == Decimal("15000.00")
-    assert Decimal(revision["proposed_snapshot"]["monthly_rent"]) == Decimal("18000.00")
+    assert Decimal(revision["current_snapshot"]["rent_amount"]) == Decimal("15000.00")
+    assert Decimal(revision["proposed_snapshot"]["rent_amount"]) == Decimal("18000.00")
 
 
 def create_listing_revision_for_admin_queue(
@@ -2541,7 +2559,7 @@ def test_admin_can_reject_pending_listing_revision(client, db_session):
     listing = db_session.get(Listing, revision.listing_id)
     revision.proposed_snapshot = {
         **revision.proposed_snapshot,
-        "monthly_rent": "18000.00",
+        "rent_amount": "18000.00",
     }
     db_session.commit()
 
@@ -2561,7 +2579,7 @@ def test_admin_can_reject_pending_listing_revision(client, db_session):
     )
     assert review.reason == "Please correct the details."
     db_session.refresh(listing)
-    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.rent_amount == Decimal("15000.00")
 
 
 @pytest.mark.parametrize("decision", ["approve", "reject"])

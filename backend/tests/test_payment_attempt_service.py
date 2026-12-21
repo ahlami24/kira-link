@@ -71,7 +71,7 @@ def create_payment_dependencies(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("5000.00"),
+        rent_amount=Decimal("5000.00"),
         description="Test listing",
         lifecycle_status="approved_unpaid",
     )

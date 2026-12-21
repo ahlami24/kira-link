@@ -31,8 +31,20 @@ class Listing(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "monthly_rent > 0",
-            name="ck_listings_monthly_rent_positive",
+            "length(trim(title)) > 0",
+            name="ck_listings_title_nonempty",
+        ),
+        CheckConstraint(
+            "description_locale IN ('om', 'am', 'en')",
+            name="ck_listings_description_locale_valid",
+        ),
+        CheckConstraint(
+            "rent_amount > 0",
+            name="ck_listings_rent_amount_positive",
+        ),
+        CheckConstraint(
+            "rent_period IN ('hourly', 'daily', 'weekly', 'monthly', 'yearly')",
+            name="ck_listings_rent_period_valid",
         ),
         CheckConstraint(
             "size_sqm IS NULL OR size_sqm > 0",
@@ -94,9 +106,30 @@ class Listing(Base):
         nullable=False,
     )
 
-    monthly_rent: Mapped[Decimal] = mapped_column(
+    title: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+        default="Untitled listing",
+        server_default=text("'Untitled listing'"),
+    )
+
+    description_locale: Mapped[str] = mapped_column(
+        String(2),
+        nullable=False,
+        default="om",
+        server_default=text("'om'"),
+    )
+
+    rent_amount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2),
         nullable=False,
+    )
+
+    rent_period: Mapped[str] = mapped_column(
+        String(10),
+        nullable=False,
+        default="monthly",
+        server_default=text("'monthly'"),
     )
 
     size_sqm: Mapped[Decimal | None] = mapped_column(
@@ -278,7 +311,7 @@ class ListingReview(Base):
     )
 
 
-_snapshot_fields = (
+_legacy_snapshot_fields = (
     "property_type_id",
     "area_id",
     "monthly_rent",
@@ -288,52 +321,82 @@ _snapshot_fields = (
     "location_detail",
 )
 
-_sqlite_snapshot_check = " AND ".join(
-    (
-        "json_type({column}) = 'object'",
-        *(
-            f"json_type({{column}}, '$.{field}') IS NOT NULL"
-            for field in _snapshot_fields
-        ),
-        *(
-            f"json_type({{column}}, '$.{field}') = 'text'"
-            for field in (
-                "property_type_id",
-                "area_id",
-                "monthly_rent",
-                "description",
-            )
-        ),
-        *(
-            f"json_type({{column}}, '$.{field}') IN ('text', 'null')"
-            for field in ("size_sqm", "location_detail")
-        ),
-        "json_type({column}, '$.seating_capacity') IN ('integer', 'null')",
-    )
+_current_snapshot_fields = (
+    "property_type_id",
+    "area_id",
+    "title",
+    "description_locale",
+    "rent_amount",
+    "rent_period",
+    "size_sqm",
+    "seating_capacity",
+    "description",
+    "location_detail",
 )
 
-_postgres_snapshot_check = " AND ".join(
-    (
-        "jsonb_typeof({column}) = 'object'",
-        "{column} ?& ARRAY["
-        + ", ".join(f"'{field}'" for field in _snapshot_fields)
-        + "]",
-        *(
-            f"jsonb_typeof({{column}}->'{field}') = 'string'"
-            for field in (
-                "property_type_id",
-                "area_id",
-                "monthly_rent",
-                "description",
-            )
-        ),
-        *(
-            f"jsonb_typeof({{column}}->'{field}') IN ('string', 'null')"
-            for field in ("size_sqm", "location_detail")
-        ),
-        "jsonb_typeof({column}->'seating_capacity') IN ('number', 'null')",
+
+def _snapshot_check(
+    column: str,
+    fields: tuple[str, ...],
+    required_text_fields: tuple[str, ...],
+    *,
+    dialect: str,
+) -> str:
+    if dialect == "sqlite":
+        checks = [
+            f"json_type({column}) = 'object'",
+            *(f"json_type({column}, '$.{field}') IS NOT NULL" for field in fields),
+            *(
+                f"json_type({column}, '$.{field}') = 'text'"
+                for field in required_text_fields
+            ),
+            *(
+                f"json_type({column}, '$.{field}') IN ('text', 'null')"
+                for field in ("size_sqm", "location_detail")
+            ),
+            f"json_type({column}, '$.seating_capacity') IN ('integer', 'null')",
+        ]
+    else:
+        fields_sql = ", ".join(f"'{field}'" for field in fields)
+        checks = [
+            f"jsonb_typeof({column}) = 'object'",
+            f"{column} ?& ARRAY[{fields_sql}]",
+            *(
+                f"jsonb_typeof({column}->'{field}') = 'string'"
+                for field in required_text_fields
+            ),
+            *(
+                f"jsonb_typeof({column}->'{field}') IN ('string', 'null')"
+                for field in ("size_sqm", "location_detail")
+            ),
+            f"jsonb_typeof({column}->'seating_capacity') IN ('number', 'null')",
+        ]
+
+    return " AND ".join(checks)
+
+
+def _revision_snapshot_check(column: str, *, dialect: str) -> str:
+    legacy = _snapshot_check(
+        column,
+        _legacy_snapshot_fields,
+        ("property_type_id", "area_id", "monthly_rent", "description"),
+        dialect=dialect,
     )
-)
+    current = _snapshot_check(
+        column,
+        _current_snapshot_fields,
+        (
+            "property_type_id",
+            "area_id",
+            "title",
+            "description_locale",
+            "rent_amount",
+            "rent_period",
+            "description",
+        ),
+        dialect=dialect,
+    )
+    return f"({legacy}) OR ({current})"
 
 
 class ListingRevision(Base):
@@ -357,19 +420,19 @@ class ListingRevision(Base):
             name="ck_listing_revisions_schema_version_positive",
         ),
         CheckConstraint(
-            _sqlite_snapshot_check.format(column="base_snapshot"),
+            _revision_snapshot_check("base_snapshot", dialect="sqlite"),
             name="ck_listing_revisions_base_snapshot_fields",
         ).ddl_if(dialect="sqlite"),
         CheckConstraint(
-            _sqlite_snapshot_check.format(column="proposed_snapshot"),
+            _revision_snapshot_check("proposed_snapshot", dialect="sqlite"),
             name="ck_listing_revisions_proposed_snapshot_fields",
         ).ddl_if(dialect="sqlite"),
         CheckConstraint(
-            _postgres_snapshot_check.format(column="base_snapshot"),
+            _revision_snapshot_check("base_snapshot", dialect="postgresql"),
             name="ck_listing_revisions_base_snapshot_fields",
         ).ddl_if(dialect="postgresql"),
         CheckConstraint(
-            _postgres_snapshot_check.format(column="proposed_snapshot"),
+            _revision_snapshot_check("proposed_snapshot", dialect="postgresql"),
             name="ck_listing_revisions_proposed_snapshot_fields",
         ).ddl_if(dialect="postgresql"),
         UniqueConstraint(
@@ -440,8 +503,8 @@ class ListingRevision(Base):
     snapshot_schema_version: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
-        default=1,
-        server_default=text("1"),
+        default=2,
+        server_default=text("2"),
     )
 
     base_snapshot: Mapped[dict[str, Any]] = mapped_column(

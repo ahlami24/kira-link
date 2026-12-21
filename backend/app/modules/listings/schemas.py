@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ListingLocale = Literal["om", "en", "am"]
+RentPeriod = Literal["hourly", "daily", "weekly", "monthly", "yearly"]
 
 
 def _normalize_description(value: str | None) -> str:
@@ -32,8 +33,11 @@ class ListingCreate(BaseModel):
 
     property_type_id: UUID
     area_id: UUID
+    title: str = Field(min_length=1, max_length=255)
+    description_locale: ListingLocale
 
-    monthly_rent: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    rent_amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    rent_period: RentPeriod
     size_sqm: Decimal | None = Field(
         default=None,
         gt=0,
@@ -50,6 +54,14 @@ class ListingCreate(BaseModel):
     def normalize_description(cls, value: str) -> str:
         return _normalize_description(value)
 
+    @field_validator("title")
+    @classmethod
+    def normalize_title(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("A title is required.")
+        return value
+
     @field_validator("location_detail")
     @classmethod
     def normalize_location_detail(cls, value: str | None) -> str | None:
@@ -61,12 +73,15 @@ class ListingUpdate(BaseModel):
 
     property_type_id: UUID | None = None
     area_id: UUID | None = None
-    monthly_rent: Decimal | None = Field(
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    description_locale: ListingLocale | None = None
+    rent_amount: Decimal | None = Field(
         default=None,
         gt=0,
         max_digits=12,
         decimal_places=2,
     )
+    rent_period: RentPeriod | None = None
     size_sqm: Decimal | None = Field(
         default=None,
         gt=0,
@@ -84,12 +99,29 @@ class ListingUpdate(BaseModel):
 
         return self
 
-    @field_validator("property_type_id", "area_id", "monthly_rent")
+    @field_validator(
+        "property_type_id",
+        "area_id",
+        "title",
+        "description_locale",
+        "rent_amount",
+        "rent_period",
+    )
     @classmethod
     def reject_null_required_fields(cls, value):
         if value is None:
             raise ValueError("This field cannot be null.")
 
+        return value
+
+    @field_validator("title")
+    @classmethod
+    def normalize_update_title(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("A title is required.")
+        value = value.strip()
+        if not value:
+            raise ValueError("A title is required.")
         return value
 
     @field_validator("description")
@@ -156,7 +188,10 @@ class ListingResponse(BaseModel):
     id: UUID
     property_type_id: UUID
     area_id: UUID
-    monthly_rent: Decimal
+    title: str
+    description_locale: ListingLocale
+    rent_amount: Decimal
+    rent_period: RentPeriod
     size_sqm: Decimal | None
     seating_capacity: int | None
     description: str
@@ -212,7 +247,10 @@ class PublicListingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
-    monthly_rent: Decimal
+    title: str
+    description_locale: ListingLocale
+    rent_amount: Decimal
+    rent_period: RentPeriod
     size_sqm: Decimal | None
     seating_capacity: int | None
     description: str

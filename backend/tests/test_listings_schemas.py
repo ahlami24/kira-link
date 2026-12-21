@@ -15,7 +15,10 @@ def valid_listing_data():
     return {
         "property_type_id": uuid4(),
         "area_id": uuid4(),
-        "monthly_rent": Decimal("15000.00"),
+        "title": "Spacious apartment",
+        "description_locale": "en",
+        "rent_amount": Decimal("15000.00"),
+        "rent_period": "monthly",
         "description": "Spacious apartment near the main road.",
     }
 
@@ -27,14 +30,17 @@ def test_listing_create_accepts_valid_data():
 
     assert listing.property_type_id == data["property_type_id"]
     assert listing.area_id == data["area_id"]
-    assert listing.monthly_rent == Decimal("15000.00")
+    assert listing.title == data["title"]
+    assert listing.description_locale == data["description_locale"]
+    assert listing.rent_amount == Decimal("15000.00")
+    assert listing.rent_period == "monthly"
     assert listing.description == data["description"]
 
 
 @pytest.mark.parametrize("rent", ["0", "-100", "0.00"])
 def test_listing_create_rejects_non_positive_rent(rent):
     data = valid_listing_data()
-    data["monthly_rent"] = rent
+    data["rent_amount"] = rent
 
     with pytest.raises(ValidationError):
         ListingCreate(**data)
@@ -102,6 +108,33 @@ def test_listing_create_normalizes_description():
     assert listing.description == "Spacious apartment."
 
 
+@pytest.mark.parametrize("title", ["", "   "])
+def test_listing_create_rejects_empty_title(title):
+    data = valid_listing_data()
+    data["title"] = title
+
+    with pytest.raises(ValidationError):
+        ListingCreate(**data)
+
+
+@pytest.mark.parametrize("locale", ["xx", "es", ""])
+def test_listing_create_rejects_unsupported_description_locale(locale):
+    data = valid_listing_data()
+    data["description_locale"] = locale
+
+    with pytest.raises(ValidationError):
+        ListingCreate(**data)
+
+
+@pytest.mark.parametrize("period", ["fortnightly", "decade", ""])
+def test_listing_create_rejects_unsupported_rent_period(period):
+    data = valid_listing_data()
+    data["rent_period"] = period
+
+    with pytest.raises(ValidationError):
+        ListingCreate(**data)
+
+
 def test_listing_update_accepts_partial_fields_and_normalizes_values():
     update = ListingUpdate(
         description="  Updated description.  ",
@@ -124,10 +157,13 @@ def test_listing_update_rejects_empty_payload():
     [
         {"property_type_id": None},
         {"area_id": None},
-        {"monthly_rent": None},
+        {"title": None},
+        {"description_locale": "xx"},
+        {"rent_amount": None},
+        {"rent_period": None},
         {"description": None},
         {"description": "  "},
-        {"monthly_rent": "0"},
+        {"rent_amount": "0"},
         {"size_sqm": "0"},
     ],
 )

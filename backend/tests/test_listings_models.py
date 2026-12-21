@@ -19,11 +19,14 @@ def revision_snapshot(listing):
     return {
         "property_type_id": str(listing.property_type_id),
         "area_id": str(listing.area_id),
-        "monthly_rent": "15000.00",
-        "size_sqm": None,
-        "seating_capacity": None,
-        "description": "Spacious apartment.",
-        "location_detail": None,
+        "title": listing.title,
+        "description_locale": listing.description_locale,
+        "rent_amount": str(listing.rent_amount),
+        "rent_period": listing.rent_period,
+        "size_sqm": (None if listing.size_sqm is None else str(listing.size_sqm)),
+        "seating_capacity": listing.seating_capacity,
+        "description": listing.description,
+        "location_detail": listing.location_detail,
     }
 
 
@@ -95,7 +98,7 @@ def test_listing_accepts_valid_record(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
 
@@ -103,9 +106,39 @@ def test_listing_accepts_valid_record(db_session):
     db_session.commit()
 
     assert listing.id is not None
+    assert listing.title == "Untitled listing"
+    assert listing.description_locale == "om"
+    assert listing.rent_period == "monthly"
     assert listing.lifecycle_status == "draft"
     assert listing.availability_status == "available"
     assert listing.content_version == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("title", ""),
+        ("description_locale", "xx"),
+        ("rent_period", "fortnightly"),
+    ],
+)
+def test_listing_rejects_invalid_content_fields(db_session, field, value):
+    user, property_type, area = create_listing_dependencies(db_session)
+
+    listing = Listing(
+        owner_id=user.id,
+        property_type_id=property_type.id,
+        area_id=area.id,
+        rent_amount=Decimal("15000.00"),
+        description="Spacious apartment.",
+        **{field: value},
+    )
+    db_session.add(listing)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+    db_session.rollback()
 
 
 @pytest.mark.parametrize("content_version", [0, -1])
@@ -120,7 +153,7 @@ def test_listing_rejects_non_positive_content_version(
             owner_id=user.id,
             property_type_id=property_type.id,
             area_id=area.id,
-            monthly_rent=Decimal("15000.00"),
+            rent_amount=Decimal("15000.00"),
             description="Spacious apartment.",
             content_version=content_version,
         )
@@ -140,7 +173,7 @@ def test_listing_rejects_non_positive_rent(db_session, rent):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=rent,
+        rent_amount=rent,
         description="Spacious apartment.",
     )
 
@@ -160,7 +193,7 @@ def test_listing_rejects_non_positive_size(db_session, size):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         size_sqm=size,
         description="Spacious apartment.",
     )
@@ -181,7 +214,7 @@ def test_listing_rejects_non_positive_seating_capacity(db_session, capacity):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         seating_capacity=capacity,
         description="Event hall.",
     )
@@ -201,7 +234,7 @@ def test_listing_rejects_invalid_lifecycle_status(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
         lifecycle_status="invalid_status",
     )
@@ -221,7 +254,7 @@ def test_listing_rejects_invalid_availability_status(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
         availability_status="invalid_status",
     )
@@ -241,7 +274,7 @@ def test_listing_photo_accepts_valid_record(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
 
@@ -268,7 +301,7 @@ def test_listing_photo_rejects_negative_position(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
 
@@ -296,7 +329,7 @@ def test_listing_rejects_duplicate_photo_positions(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
 
@@ -330,7 +363,7 @@ def test_listing_deletion_cascades_to_photos(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
 
@@ -363,7 +396,7 @@ def test_different_listings_can_have_same_photo_position(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="First apartment.",
     )
 
@@ -371,7 +404,7 @@ def test_different_listings_can_have_same_photo_position(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("18000.00"),
+        rent_amount=Decimal("18000.00"),
         description="Second apartment.",
     )
 
@@ -405,7 +438,7 @@ def test_listing_accepts_multiple_ordered_photos(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
 
@@ -438,7 +471,7 @@ def test_listing_review_accepts_valid_decisions(db_session, decision, reason):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -478,7 +511,7 @@ def test_listing_review_rejects_invalid_decisions_or_reasons(
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -504,7 +537,7 @@ def test_listing_revision_accepts_required_snapshots(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -520,18 +553,21 @@ def test_listing_revision_accepts_required_snapshots(db_session):
     assert revision.revision_number == 1
     assert revision.status == "draft"
     assert revision.base_listing_version == 1
-    assert revision.snapshot_schema_version == 1
+    assert revision.snapshot_schema_version == 2
     assert set(revision.base_snapshot) == {
         "property_type_id",
         "area_id",
-        "monthly_rent",
+        "title",
+        "description_locale",
+        "rent_amount",
+        "rent_period",
         "size_sqm",
         "seating_capacity",
         "description",
         "location_detail",
     }
     assert revision.base_snapshot["property_type_id"] == str(property_type.id)
-    assert revision.base_snapshot["monthly_rent"] == "15000.00"
+    assert revision.base_snapshot["rent_amount"] == "15000.00"
 
 
 @pytest.mark.parametrize(
@@ -552,7 +588,7 @@ def test_listing_revision_rejects_non_positive_values(
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -578,7 +614,7 @@ def test_listing_revision_rejects_invalid_status(db_session, status):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -601,7 +637,7 @@ def test_listing_revision_requires_all_snapshot_fields(
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -625,7 +661,7 @@ def test_listing_revision_requires_snapshot_objects(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -650,7 +686,7 @@ def test_listing_revision_requires_both_snapshot_columns(
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -671,7 +707,7 @@ def test_listing_revision_number_is_unique_per_listing(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -695,14 +731,14 @@ def test_listing_revision_correction_must_reference_same_listing(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="First apartment.",
     )
     second_listing = Listing(
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("18000.00"),
+        rent_amount=Decimal("18000.00"),
         description="Second apartment.",
     )
     db_session.add_all([first_listing, second_listing])
@@ -733,7 +769,7 @@ def test_listing_revision_allows_only_one_active_revision_per_listing(db_session
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -770,7 +806,7 @@ def test_listing_revision_review_accepts_valid_decisions(
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -811,7 +847,7 @@ def test_listing_revision_review_rejects_invalid_decisions_or_reasons(
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
@@ -840,7 +876,7 @@ def test_listing_revision_allows_only_one_review_decision(db_session):
         owner_id=user.id,
         property_type_id=property_type.id,
         area_id=area.id,
-        monthly_rent=Decimal("15000.00"),
+        rent_amount=Decimal("15000.00"),
         description="Spacious apartment.",
     )
     db_session.add(listing)
