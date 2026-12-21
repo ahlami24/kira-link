@@ -28,6 +28,7 @@ from app.modules.listings.service import (
     InvalidListingRevisionReviewReasonError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
+    ListingAvailabilityStateConflictError,
     ListingNotFoundError,
     ListingPhotoNotFoundError,
     ListingReviewStateConflictError,
@@ -42,6 +43,7 @@ from app.modules.listings.service import (
     create_listing,
     create_listing_revision,
     get_listing_id_for_revision,
+    get_listing_photo,
     get_owner_listings,
     get_pending_review_listings,
     get_public_listing,
@@ -53,6 +55,7 @@ from app.modules.listings.service import (
     submit_listing_for_review,
     submit_listing_revision,
     update_listing,
+    update_listing_availability,
     update_listing_revision,
 )
 from app.modules.locations.models import (
@@ -241,6 +244,122 @@ def test_update_listing_applies_partial_updates(db_session):
     assert revision.proposed_snapshot["title"] == "Updated title"
     assert revision.proposed_snapshot["description_locale"] == "am"
     assert revision.proposed_snapshot["rent_period"] == "weekly"
+
+
+@pytest.mark.parametrize(
+    ("initial_status", "target_status"),
+    [
+        (initial, target)
+        for initial in ("available", "rented", "unavailable")
+        for target in ("available", "rented", "unavailable")
+    ],
+)
+def test_update_listing_availability_transitions_preserve_publication_metadata(
+    db_session,
+    initial_status,
+    target_status,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    now = datetime.now(UTC)
+    previous_rented_at = now - timedelta(days=2) if initial_status == "rented" else None
+    listing.lifecycle_status = "published"
+    listing.availability_status = initial_status
+    listing.rented_at = previous_rented_at
+    listing.expires_at = now + timedelta(days=14)
+    listing.hold_expires_at = now + timedelta(hours=1)
+    db_session.commit()
+    original_expiry = listing.expires_at
+    original_hold = listing.hold_expires_at
+    before_update = datetime.now(UTC)
+
+    updated = update_listing_availability(
+        db_session,
+        listing.id,
+        owner.id,
+        target_status,
+    )
+    after_update = datetime.now(UTC)
+
+    assert updated.availability_status == target_status
+    assert updated.lifecycle_status == "published"
+    assert updated.expires_at.replace(tzinfo=UTC) == original_expiry
+    assert updated.hold_expires_at.replace(tzinfo=UTC) == original_hold
+
+    if target_status == initial_status:
+        expected_rented_at = previous_rented_at
+        if expected_rented_at is not None:
+            assert updated.rented_at.replace(tzinfo=UTC) == expected_rented_at
+        else:
+            assert updated.rented_at is None
+    elif target_status == "rented":
+        assert before_update <= updated.rented_at.replace(tzinfo=UTC) <= after_update
+    else:
+        assert updated.rented_at is None
+
+
+@pytest.mark.parametrize(
+    "lifecycle_status",
+    ["draft", "pending_review", "approved_unpaid", "expired", "archived"],
+)
+def test_update_listing_availability_rejects_non_published_listings(
+    db_session,
+    lifecycle_status,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = lifecycle_status
+    db_session.commit()
+
+    with pytest.raises(ListingAvailabilityStateConflictError):
+        update_listing_availability(
+            db_session,
+            listing.id,
+            owner.id,
+            "rented",
+        )
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == lifecycle_status
+    assert listing.availability_status == "available"
+    assert listing.rented_at is None
+
+
+def test_update_listing_availability_hides_another_owners_listing(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "published"
+    other_owner = User(
+        full_name="Other Owner",
+        phone_number="+251911000099",
+        password_hash="test-password-hash",
+    )
+    db_session.add(other_owner)
+    db_session.commit()
+
+    with pytest.raises(ListingNotFoundError):
+        update_listing_availability(
+            db_session,
+            listing.id,
+            other_owner.id,
+            "rented",
+        )
+
+    db_session.refresh(listing)
+    assert listing.availability_status == "available"
+    assert listing.rented_at is None
 
 
 def test_update_listing_hides_unknown_and_other_owner_listings(db_session):
@@ -1992,6 +2111,113 @@ def test_get_recently_rented_listings_excludes_old_records(
     results = get_recently_rented_listings(db_session, "om")
 
     assert results == []
+
+
+def test_recently_rented_feed_filters_cutoff_future_and_orders_newest_first(
+    db_session,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "RECENTLY_RENTED_DISPLAY_DAYS", 30)
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    now = datetime.now(UTC)
+    oldest_recent = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=now - timedelta(days=30) + timedelta(seconds=5),
+    )
+    newest = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=now - timedelta(days=2),
+    )
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=now + timedelta(minutes=1),
+    )
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=now - timedelta(days=31),
+    )
+    create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="unavailable",
+        rented_at=now - timedelta(days=1),
+    )
+    available = create_public_listing(db_session, user, property_type, area)
+
+    recently_rented = get_recently_rented_listings(db_session, "om")
+    normal_browse = get_public_listings(db_session, "om")
+
+    assert [listing.id for listing in recently_rented] == [
+        newest.id,
+        oldest_recent.id,
+    ]
+    assert [listing.id for listing in normal_browse] == [available.id]
+
+
+def test_recently_rented_detail_and_photo_share_visibility_rules(
+    db_session,
+    monkeypatch,
+):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    photo = add_listing_photos(db_session, listing, 1)[0]
+    monkeypatch.setattr(
+        "app.modules.listings.service.get_photo_media_type",
+        lambda _content: "image/png",
+    )
+    storage = SimpleNamespace(read=lambda _storage_key: b"image")
+
+    detail = get_public_listing(db_session, listing.id, "om")
+    photo_content = get_listing_photo(
+        db_session,
+        listing.id,
+        photo.id,
+        None,
+        storage,
+    )
+
+    assert detail is not None
+    assert detail.availability_status == "rented"
+    assert photo_content == (b"image", "image/png")
+
+    listing.rented_at = datetime.now(UTC) - timedelta(
+        days=settings.RECENTLY_RENTED_DISPLAY_DAYS + 1
+    )
+    db_session.commit()
+    assert get_public_listing(db_session, listing.id, "om") is None
+    with pytest.raises(ListingPhotoNotFoundError):
+        get_listing_photo(
+            db_session,
+            listing.id,
+            photo.id,
+            None,
+            storage,
+        )
 
 
 @pytest.mark.parametrize(

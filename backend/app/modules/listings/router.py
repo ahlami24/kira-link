@@ -29,6 +29,7 @@ from app.modules.listings.photo_validation import (
 from app.modules.listings.schemas import (
     AdminListingResponse,
     AdminListingRevisionResponse,
+    ListingAvailabilityUpdate,
     ListingCreate,
     ListingLocale,
     ListingPhotoReorderRequest,
@@ -48,6 +49,7 @@ from app.modules.listings.service import (
     InvalidListingRevisionReviewReasonError,
     InvalidPropertyTypeError,
     InvalidSeatingCapacityError,
+    ListingAvailabilityStateConflictError,
     ListingNotFoundError,
     ListingPhotoLimitExceededError,
     ListingPhotoNotFoundError,
@@ -80,6 +82,7 @@ from app.modules.listings.service import (
     submit_listing_for_review,
     submit_listing_revision,
     update_listing,
+    update_listing_availability,
     update_listing_revision,
     upload_listing_photo,
 )
@@ -564,6 +567,35 @@ def get_listing_revisions_endpoint(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found.",
+        ) from exc
+
+
+@router.patch(
+    "/{listing_id}/availability",
+    response_model=ListingResponse,
+)
+def update_listing_availability_endpoint(
+    listing_id: UUID,
+    availability_update: ListingAvailabilityUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        return update_listing_availability(
+            db,
+            listing_id,
+            current_user.id,
+            availability_update.availability_status,
+        )
+    except ListingNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from exc
+    except ListingAvailabilityStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
         ) from exc
 
 

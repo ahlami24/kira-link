@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 ListingLocale = Literal["om", "en", "am"]
 RentPeriod = Literal["hourly", "daily", "weekly", "monthly", "yearly"]
+AvailabilityStatus = Literal["available", "rented", "unavailable"]
 
 
 def _normalize_description(value: str | None) -> str:
@@ -138,6 +139,12 @@ class ListingUpdate(BaseModel):
         return _normalize_location_detail(value)
 
 
+class ListingAvailabilityUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    availability_status: AvailabilityStatus
+
+
 class ListingRevisionCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -251,6 +258,7 @@ class PublicListingResponse(BaseModel):
     description_locale: ListingLocale
     rent_amount: Decimal
     rent_period: RentPeriod
+    availability_status: AvailabilityStatus
     size_sqm: Decimal | None
     seating_capacity: int | None
     description: str

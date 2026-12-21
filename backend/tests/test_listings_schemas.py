@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.modules.listings.schemas import (
+    ListingAvailabilityUpdate,
     ListingCreate,
     ListingRejectionRequest,
     ListingUpdate,
@@ -170,6 +171,27 @@ def test_listing_update_rejects_empty_payload():
 def test_listing_update_rejects_invalid_values(payload):
     with pytest.raises(ValidationError):
         ListingUpdate(**payload)
+
+
+@pytest.mark.parametrize("availability_status", ["available", "rented", "unavailable"])
+def test_listing_availability_update_accepts_supported_statuses(availability_status):
+    update = ListingAvailabilityUpdate(availability_status=availability_status)
+
+    assert update.availability_status == availability_status
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"availability_status": "pending"},
+        {"availability_status": None},
+        {"availability_status": "rented", "lifecycle_status": "published"},
+    ],
+)
+def test_listing_availability_update_rejects_invalid_payloads(payload):
+    with pytest.raises(ValidationError):
+        ListingAvailabilityUpdate(**payload)
 
 
 def test_listing_rejection_request_strips_reason():

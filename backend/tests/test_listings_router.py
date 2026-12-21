@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -327,6 +327,123 @@ def test_owner_can_update_every_supported_listing_field(client, db_session):
     assert data["description"] == "Updated hall description."
     assert data["location_detail"] == "Near the city center"
     assert data["lifecycle_status"] == "draft"
+
+
+@pytest.mark.parametrize(
+    "availability_status",
+    ["available", "rented", "unavailable"],
+)
+def test_owner_can_update_published_listing_availability(
+    client,
+    db_session,
+    availability_status,
+):
+    owner, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    listing.lifecycle_status = "published"
+    listing.expires_at = datetime.now(UTC) + timedelta(days=14)
+    listing.hold_expires_at = datetime.now(UTC) + timedelta(hours=1)
+    db_session.commit()
+    original_expiry = listing.expires_at.replace(tzinfo=UTC)
+    original_hold = listing.hold_expires_at.replace(tzinfo=UTC)
+
+    response = client.patch(
+        f"/listings/{listing.id}/availability",
+        headers=headers,
+        json={"availability_status": availability_status},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["availability_status"] == availability_status
+    assert data["lifecycle_status"] == "published"
+    db_session.refresh(listing)
+    assert listing.expires_at.replace(tzinfo=UTC) == original_expiry
+    assert listing.hold_expires_at.replace(tzinfo=UTC) == original_hold
+    if availability_status == "rented":
+        assert listing.rented_at is not None
+    else:
+        assert listing.rented_at is None
+
+
+def test_listing_availability_endpoint_requires_authentication(client, db_session):
+    owner, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+
+    response = client.patch(
+        f"/listings/{listing.id}/availability",
+        json={"availability_status": "rented"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_listing_availability_endpoint_rejects_non_owner(
+    client,
+    db_session,
+):
+    owner, owner_headers = register_and_login(client, db_session)
+    other_owner, other_headers = register_and_login(
+        client,
+        db_session,
+        phone_number="0912345679",
+    )
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        owner_headers,
+        property_type,
+        area,
+    )
+    listing.lifecycle_status = "published"
+    db_session.commit()
+
+    response = client.patch(
+        f"/listings/{listing.id}/availability",
+        headers=other_headers,
+        json={"availability_status": "rented"},
+    )
+
+    assert other_owner.id != owner.id
+    assert response.status_code == 404
+
+
+def test_listing_availability_endpoint_rejects_non_published_listing(
+    client,
+    db_session,
+):
+    owner, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+
+    response = client.patch(
+        f"/listings/{listing.id}/availability",
+        headers=headers,
+        json={"availability_status": "rented"},
+    )
+
+    assert response.status_code == 409
 
 
 def test_owner_can_clear_optional_listing_fields(client, db_session):
@@ -1213,6 +1330,7 @@ def test_public_listing_details_are_available_anonymously(
     data = response.json()
 
     assert data["id"] == str(listing.id)
+    assert data["availability_status"] == "available"
     assert data["title"] == listing.title
     assert data["description_locale"] == listing.description_locale
     assert Decimal(data["rent_amount"]) == Decimal("15000.00")
@@ -1721,6 +1839,7 @@ def test_recently_rented_endpoint_returns_recent_listings(
 
     assert len(data) == 1
     assert data[0]["id"] == str(listing.id)
+    assert data[0]["availability_status"] == "rented"
     assert data[0]["photos"] == [
         {
             "id": str(photo.id),
@@ -1730,6 +1849,10 @@ def test_recently_rented_endpoint_returns_recent_listings(
         for photo in photos
     ]
     assert "storage_key" not in response.text
+
+    detail_response = client.get(f"/listings/{listing.id}")
+    assert detail_response.status_code == 200
+    assert detail_response.json()["availability_status"] == "rented"
 
 
 def test_public_listing_rejects_unsupported_locale(client):

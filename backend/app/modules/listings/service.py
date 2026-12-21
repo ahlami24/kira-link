@@ -21,6 +21,7 @@ from app.modules.listings.photo_validation import get_photo_media_type
 from app.modules.listings.schemas import (
     AdminListingResponse,
     AdminListingRevisionResponse,
+    AvailabilityStatus,
     ListingCreate,
     ListingLocale,
     ListingResponse,
@@ -83,6 +84,10 @@ class ListingReviewStateConflictError(Exception):
 
 
 class ListingUpdateStateConflictError(Exception):
+    pass
+
+
+class ListingAvailabilityStateConflictError(Exception):
     pass
 
 
@@ -167,7 +172,7 @@ def _next_listing_revision_number(db: Session, listing_id: UUID) -> int:
     return (latest_number or 0) + 1
 
 
-def _get_owned_listing_for_revision(
+def _get_owned_listing(
     db: Session,
     listing_id: UUID,
     owner_id: UUID,
@@ -248,7 +253,7 @@ def create_listing_revision(
     based_on_revision_id: UUID | None = None,
 ) -> ListingRevision:
     try:
-        listing = _get_owned_listing_for_revision(db, listing_id, owner_id)
+        listing = _get_owned_listing(db, listing_id, owner_id)
         if listing.lifecycle_status not in {"approved_unpaid", "published"}:
             raise ListingRevisionStateConflictError(
                 "Only approved unpaid or published listings can be revised."
@@ -335,7 +340,7 @@ def update_listing_revision(
     listing_data: ListingUpdate,
 ) -> ListingRevision:
     try:
-        listing = _get_owned_listing_for_revision(db, listing_id, owner_id)
+        listing = _get_owned_listing(db, listing_id, owner_id)
         revision = _get_revision_for_listing(db, listing.id, revision_id)
 
         if revision.status != "draft":
@@ -370,7 +375,7 @@ def submit_listing_revision(
     revision_id: UUID,
 ) -> ListingRevision:
     try:
-        listing = _get_owned_listing_for_revision(db, listing_id, owner_id)
+        listing = _get_owned_listing(db, listing_id, owner_id)
         revision = _get_revision_for_listing(db, listing.id, revision_id)
 
         if revision.status != "draft":
@@ -1025,6 +1030,39 @@ def update_listing(
     return listing
 
 
+def update_listing_availability(
+    db: Session,
+    listing_id: UUID,
+    owner_id: UUID,
+    availability_status: AvailabilityStatus,
+) -> Listing:
+    try:
+        listing = _get_owned_listing(db, listing_id, owner_id)
+        if listing.lifecycle_status != "published":
+            raise ListingAvailabilityStateConflictError(
+                "Only published listings can change availability."
+            )
+
+        if listing.availability_status == availability_status:
+            db.commit()
+            db.refresh(listing)
+            return listing
+
+        listing.availability_status = availability_status
+        listing.rented_at = (
+            datetime.now(UTC) if availability_status == "rented" else None
+        )
+        db.commit()
+        db.refresh(listing)
+        return listing
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Failed to roll back listing availability transaction.")
+        raise
+
+
 def submit_listing_for_review(
     db: Session,
     listing_id: UUID,
@@ -1253,6 +1291,7 @@ def _build_public_listing(
         description_locale=listing.description_locale,
         rent_amount=listing.rent_amount,
         rent_period=listing.rent_period,
+        availability_status=listing.availability_status,
         size_sqm=listing.size_sqm,
         seating_capacity=listing.seating_capacity,
         description=listing.description,
@@ -1360,7 +1399,7 @@ def get_public_listing(
 
     statement = _public_listing_statement().where(
         Listing.id == listing_id,
-        _public_available_listing_condition(now),
+        _public_listing_visibility_condition(now),
     )
 
     row = db.execute(statement).first()
@@ -1386,7 +1425,7 @@ def get_recently_rented_listings(
     statement = (
         _public_listing_statement()
         .where(_recently_rented_listing_condition(now))
-        .order_by(Listing.rented_at.desc())
+        .order_by(Listing.rented_at.desc(), Listing.id.desc())
     )
 
     rows = db.execute(statement).all()
@@ -1422,7 +1461,6 @@ def _build_admin_listing(
         property_type_id=listing.property_type_id,
         area_id=listing.area_id,
         lifecycle_status=listing.lifecycle_status,
-        availability_status=listing.availability_status,
         updated_at=listing.updated_at,
         owner={
             "id": owner.id,
