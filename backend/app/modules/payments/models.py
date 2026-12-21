@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
@@ -15,9 +16,13 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+
+if TYPE_CHECKING:
+    from app.modules.listings.models import Listing
+    from app.modules.users.models import User
 
 
 class ListingFeePlan(Base):
@@ -273,10 +278,106 @@ class ContactPackagePlan(Base):
     )
 
 
+class ContactAccessFeePlan(Base):
+    __tablename__ = "contact_access_fee_plans"
+
+    __table_args__ = (
+        CheckConstraint(
+            "version > 0",
+            name="ck_contact_access_fee_plans_version_positive",
+        ),
+        CheckConstraint(
+            "amount > 0",
+            name="ck_contact_access_fee_plans_amount_positive",
+        ),
+        CheckConstraint(
+            "length(currency) = 3 AND currency = upper(currency)",
+            name="ck_contact_access_fee_plans_currency_valid",
+        ),
+        CheckConstraint(
+            "currency GLOB '[A-Z][A-Z][A-Z]'",
+            name="ck_contact_access_fee_plans_currency",
+        ).ddl_if(dialect="sqlite"),
+        CheckConstraint(
+            "currency ~ '^[A-Z]{3}$'",
+            name="ck_contact_access_fee_plans_currency",
+        ).ddl_if(dialect="postgresql"),
+        UniqueConstraint("version", name="uq_contact_access_fee_plans_version"),
+        Index(
+            "uq_contact_access_fee_plans_active",
+            "is_active",
+            unique=True,
+            postgresql_where=text("is_active = true"),
+            sqlite_where=text("is_active = true"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    version: Mapped[int] = mapped_column(nullable=False)
+
+    amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+    )
+
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="ETB",
+        server_default=text("'ETB'"),
+    )
+
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+
 class PaymentOrder(Base):
     __tablename__ = "payment_orders"
 
     __table_args__ = (
+        CheckConstraint(
+            "purchase_type IN ('listing_publication', 'listing_contact_access')",
+            name="ck_payment_orders_purchase_type_valid",
+        ),
+        CheckConstraint(
+            "("
+            "purchase_type = 'listing_publication' "
+            "AND fee_plan_id IS NOT NULL "
+            "AND contact_access_fee_plan_id IS NULL "
+            "AND validity_days IS NOT NULL "
+            "AND validity_days > 0 "
+            "AND access_duration_days IS NULL"
+            ") OR ("
+            "purchase_type = 'listing_contact_access' "
+            "AND fee_plan_id IS NULL "
+            "AND contact_access_fee_plan_id IS NOT NULL "
+            "AND validity_days IS NULL "
+            "AND access_duration_days IS NOT NULL "
+            "AND access_duration_days > 0 "
+            "AND access_duration_days = 5"
+            ")",
+            name="ck_payment_orders_purchase_references_valid",
+        ),
         CheckConstraint(
             "plan_version > 0",
             name="ck_payment_orders_plan_version_positive",
@@ -316,14 +417,26 @@ class PaymentOrder(Base):
         nullable=False,
     )
 
+    purchase_type: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="listing_publication",
+        server_default=text("'listing_publication'"),
+    )
+
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
     )
 
-    fee_plan_id: Mapped[uuid.UUID] = mapped_column(
+    fee_plan_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("listing_fee_plans.id", ondelete="RESTRICT"),
-        nullable=False,
+        nullable=True,
+    )
+
+    contact_access_fee_plan_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("contact_access_fee_plans.id", ondelete="RESTRICT"),
+        nullable=True,
     )
 
     plan_version: Mapped[int] = mapped_column(nullable=False)
@@ -338,7 +451,9 @@ class PaymentOrder(Base):
         nullable=False,
     )
 
-    validity_days: Mapped[int] = mapped_column(nullable=False)
+    validity_days: Mapped[int | None] = mapped_column(nullable=True)
+
+    access_duration_days: Mapped[int | None] = mapped_column(nullable=True)
 
     status: Mapped[str] = mapped_column(
         String(30),
@@ -357,6 +472,69 @@ class PaymentOrder(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class ContactAccess(Base):
+    __tablename__ = "contact_access"
+
+    __table_args__ = (
+        CheckConstraint(
+            "expires_at > granted_at",
+            name="ck_contact_access_expiration_after_grant",
+        ),
+        UniqueConstraint(
+            "payment_order_id",
+            name="uq_contact_access_payment_order",
+        ),
+        Index(
+            "ix_contact_access_user_listing_expires",
+            "user_id",
+            "listing_id",
+            "expires_at",
+        ),
+        Index("ix_contact_access_listing_id", "listing_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    listing_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("listings.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    payment_order_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("payment_orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    granted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    user: Mapped["User"] = relationship("User")
+    listing: Mapped["Listing"] = relationship("Listing")
+    payment_order: Mapped["PaymentOrder"] = relationship("PaymentOrder")
 
 
 class PaymentMethod(Base):

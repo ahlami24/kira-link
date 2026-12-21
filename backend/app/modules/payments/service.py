@@ -11,8 +11,8 @@ from app.modules.catalogue.models import PropertyType
 from app.modules.listings.models import Listing
 from app.modules.locations.models import Area, Neighborhood, Town
 from app.modules.payments.models import (
-    ContactPackage,
-    ContactPackagePlan,
+    ContactAccess,
+    ContactAccessFeePlan,
     ListingFeePlan,
     PaymentAttempt,
     PaymentConfig,
@@ -33,6 +33,7 @@ from app.modules.payments.schemas import (
     PaymentReconciliationSummary,
     PaymentReconciliationVerificationResponse,
 )
+from app.modules.users.models import User
 from app.shared.storage.base import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -62,15 +63,32 @@ class ListingFeePlanNotFoundError(Exception):
     pass
 
 
-class ContactPackageNotFoundError(Exception):
+class ContactAccessFeePlanNotFoundError(Exception):
     pass
 
 
-class ContactPackagePlanNotFoundError(Exception):
+class ContactAccessFeePlanConflictError(Exception):
     pass
 
 
-class ContactPackageConflictError(Exception):
+class ActiveContactAccessFeePlanNotFoundError(Exception):
+    pass
+
+
+class ContactAccessAlreadyAvailableError(Exception):
+    def __init__(self, expires_at: datetime):
+        self.expires_at = expires_at
+
+
+class ContactAccessUnavailableError(Exception):
+    pass
+
+
+class ContactAccessSelfPurchaseError(Exception):
+    pass
+
+
+class ContactAccessListingNotEligibleError(Exception):
     pass
 
 
@@ -156,6 +174,36 @@ class PaymentEvidenceAlreadyExistsError(Exception):
 
 class PaymentEvidenceNotFoundError(Exception):
     pass
+
+
+CONTACT_ACCESS_DURATION_DAYS = 5
+
+
+def _is_contact_access_listing_eligible(
+    listing: Listing,
+    now: datetime,
+) -> bool:
+    if (
+        listing.lifecycle_status != "published"
+        or listing.availability_status != "available"
+    ):
+        return False
+
+    expires_at = listing.expires_at
+    if expires_at is not None:
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at <= now:
+            return False
+
+    hold_expires_at = listing.hold_expires_at
+    if hold_expires_at is not None:
+        if hold_expires_at.tzinfo is None:
+            hold_expires_at = hold_expires_at.replace(tzinfo=UTC)
+        if hold_expires_at > now:
+            return False
+
+    return True
 
 
 def create_listing_fee_plan(
@@ -300,6 +348,7 @@ def create_payment_order(
             select(PaymentOrder)
             .where(
                 PaymentOrder.listing_id == listing_id,
+                PaymentOrder.purchase_type == "listing_publication",
                 PaymentOrder.status.in_(["awaiting_payment", "payment_submitted"]),
             )
             .order_by(PaymentOrder.created_at.desc())
@@ -369,12 +418,15 @@ def create_payment_order(
 
         order = PaymentOrder(
             listing_id=listing.id,
+            purchase_type="listing_publication",
             user_id=user_id,
             fee_plan_id=fee_plan.id,
+            contact_access_fee_plan_id=None,
             plan_version=fee_plan.version,
             amount=fee_plan.amount,
             currency=fee_plan.currency,
             validity_days=fee_plan.validity_days,
+            access_duration_days=None,
             status="awaiting_payment",
             expires_at=now + timedelta(hours=payment_config.payment_window_hours),
         )
@@ -394,6 +446,120 @@ def create_payment_order(
         ActiveListingFeePlanNotFoundError,
         ZeroFeePlanError,
         PaymentConfigNotFoundError,
+    ):
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def create_contact_access_payment_order(
+    db: Session,
+    *,
+    listing_id: UUID,
+    user_id: UUID,
+) -> PaymentOrder:
+    try:
+        listing = db.scalar(
+            select(Listing)
+            .where(Listing.id == listing_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if listing is None:
+            raise ListingNotFoundError
+
+        if listing.owner_id == user_id:
+            raise ContactAccessSelfPurchaseError
+
+        now = datetime.now(UTC)
+        active_access = db.scalar(
+            select(ContactAccess)
+            .where(
+                ContactAccess.user_id == user_id,
+                ContactAccess.listing_id == listing_id,
+                ContactAccess.expires_at > now,
+            )
+            .order_by(ContactAccess.expires_at.desc())
+            .with_for_update()
+        )
+        if active_access is not None:
+            expires_at = active_access.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            raise ContactAccessAlreadyAvailableError(expires_at)
+
+        if not _is_contact_access_listing_eligible(listing, now):
+            raise ContactAccessListingNotEligibleError
+
+        existing_order = db.scalar(
+            select(PaymentOrder)
+            .where(
+                PaymentOrder.purchase_type == "listing_contact_access",
+                PaymentOrder.listing_id == listing_id,
+                PaymentOrder.user_id == user_id,
+                PaymentOrder.status.in_(["awaiting_payment", "payment_submitted"]),
+            )
+            .order_by(PaymentOrder.created_at.desc())
+            .with_for_update()
+        )
+        if existing_order is not None:
+            expires_at = existing_order.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if expires_at > now:
+                db.commit()
+                db.refresh(existing_order)
+                return existing_order
+            existing_order.status = "expired"
+            db.flush()
+
+        payment_config = db.scalar(
+            select(PaymentConfig)
+            .where(PaymentConfig.id == 1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if payment_config is None:
+            raise PaymentConfigNotFoundError
+
+        fee_plan = db.scalar(
+            select(ContactAccessFeePlan)
+            .where(ContactAccessFeePlan.is_active.is_(True))
+            .with_for_update()
+        )
+        if fee_plan is None:
+            raise ActiveContactAccessFeePlanNotFoundError
+
+        order = PaymentOrder(
+            listing_id=listing.id,
+            purchase_type="listing_contact_access",
+            user_id=user_id,
+            fee_plan_id=None,
+            contact_access_fee_plan_id=fee_plan.id,
+            plan_version=fee_plan.version,
+            amount=fee_plan.amount,
+            currency=fee_plan.currency,
+            validity_days=None,
+            access_duration_days=CONTACT_ACCESS_DURATION_DAYS,
+            status="awaiting_payment",
+            expires_at=now + timedelta(hours=payment_config.payment_window_hours),
+        )
+        db.add(order)
+        db.commit()
+        db.refresh(order)
+        return order
+
+    except (
+        ListingNotFoundError,
+        ContactAccessSelfPurchaseError,
+        ContactAccessAlreadyAvailableError,
+        ContactAccessListingNotEligibleError,
+        PaymentConfigNotFoundError,
+        ActiveContactAccessFeePlanNotFoundError,
     ):
         db.rollback()
         raise
@@ -512,134 +678,18 @@ def update_listing_fee_plan_status(
         raise
 
 
-def create_contact_package(
+def create_contact_access_fee_plan(
     db: Session,
     *,
-    code: str,
-    display_name: str,
-    display_order: int,
-    admin_id: UUID,
-) -> ContactPackage:
-    try:
-        package = ContactPackage(
-            code=code,
-            display_name=display_name,
-            display_order=display_order,
-            created_by=admin_id,
-        )
-        db.add(package)
-        db.commit()
-        db.refresh(package)
-        return package
-
-    except IntegrityError as exc:
-        db.rollback()
-        raise ContactPackageConflictError from exc
-
-    except Exception:
-        db.rollback()
-        raise
-
-
-def list_contact_packages(db: Session) -> list[ContactPackage]:
-    return list(
-        db.scalars(
-            select(ContactPackage).order_by(
-                ContactPackage.display_order,
-                ContactPackage.code,
-            )
-        ).all()
-    )
-
-
-def update_contact_package(
-    db: Session,
-    *,
-    package_id: UUID,
-    display_name: str | None,
-    display_order: int | None,
-) -> ContactPackage:
-    try:
-        package = db.scalar(
-            select(ContactPackage)
-            .where(ContactPackage.id == package_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-
-        if package is None:
-            raise ContactPackageNotFoundError
-
-        if display_name is not None:
-            package.display_name = display_name
-        if display_order is not None:
-            package.display_order = display_order
-
-        db.commit()
-        db.refresh(package)
-        return package
-
-    except ContactPackageNotFoundError:
-        db.rollback()
-        raise
-
-    except Exception:
-        db.rollback()
-        raise
-
-
-def list_contact_package_plans(
-    db: Session,
-    *,
-    package_id: UUID,
-) -> list[ContactPackagePlan]:
-    package = db.get(ContactPackage, package_id)
-
-    if package is None:
-        raise ContactPackageNotFoundError
-
-    return list(
-        db.scalars(
-            select(ContactPackagePlan)
-            .where(ContactPackagePlan.package_id == package_id)
-            .order_by(ContactPackagePlan.version.desc())
-        ).all()
-    )
-
-
-def create_contact_package_plan(
-    db: Session,
-    *,
-    package_id: UUID,
     amount: Decimal,
     currency: str,
-    contact_slots: int,
-    access_duration_days: int,
     admin_id: UUID,
-) -> ContactPackagePlan:
+) -> ContactAccessFeePlan:
     try:
-        package = db.scalar(
-            select(ContactPackage)
-            .where(ContactPackage.id == package_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-
-        if package is None:
-            raise ContactPackageNotFoundError
-
-        latest_version = db.scalar(
-            select(func.max(ContactPackagePlan.version)).where(
-                ContactPackagePlan.package_id == package_id
-            )
-        )
-
+        latest_version = db.scalar(select(func.max(ContactAccessFeePlan.version)))
         active_plan = db.scalar(
-            select(ContactPackagePlan)
-            .where(
-                ContactPackagePlan.package_id == package_id,
-                ContactPackagePlan.is_active.is_(True),
-            )
+            select(ContactAccessFeePlan)
+            .where(ContactAccessFeePlan.is_active.is_(True))
             .with_for_update()
         )
 
@@ -647,13 +697,10 @@ def create_contact_package_plan(
             active_plan.is_active = False
             db.flush()
 
-        plan = ContactPackagePlan(
-            package_id=package.id,
+        plan = ContactAccessFeePlan(
             version=(latest_version or 0) + 1,
             amount=amount,
             currency=currency,
-            contact_slots=contact_slots,
-            access_duration_days=access_duration_days,
             is_active=True,
             created_by=admin_id,
         )
@@ -662,67 +709,51 @@ def create_contact_package_plan(
         db.refresh(plan)
         return plan
 
-    except ContactPackageNotFoundError:
-        db.rollback()
-        raise
-
     except IntegrityError as exc:
         db.rollback()
-        raise ContactPackageConflictError from exc
+        raise ContactAccessFeePlanConflictError from exc
 
     except Exception:
         db.rollback()
         raise
 
 
-def update_contact_package_plan_status(
+def list_contact_access_fee_plans(db: Session) -> list[ContactAccessFeePlan]:
+    return list(
+        db.scalars(
+            select(ContactAccessFeePlan).order_by(ContactAccessFeePlan.version.desc())
+        ).all()
+    )
+
+
+def update_contact_access_fee_plan_status(
     db: Session,
     *,
     plan_id: UUID,
     is_active: bool,
-) -> ContactPackagePlan:
+) -> ContactAccessFeePlan:
     try:
-        existing_plan = db.get(ContactPackagePlan, plan_id)
-
-        if existing_plan is None:
-            raise ContactPackagePlanNotFoundError
-
-        package = db.scalar(
-            select(ContactPackage)
-            .where(ContactPackage.id == existing_plan.package_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-
-        if package is None:
-            raise ContactPackageNotFoundError
-
         plan = db.scalar(
-            select(ContactPackagePlan)
-            .where(
-                ContactPackagePlan.id == plan_id,
-                ContactPackagePlan.package_id == package.id,
-            )
+            select(ContactAccessFeePlan)
+            .where(ContactAccessFeePlan.id == plan_id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-
         if plan is None:
-            raise ContactPackagePlanNotFoundError
+            raise ContactAccessFeePlanNotFoundError
 
         if plan.is_active == is_active:
             return plan
 
         if is_active:
             active_plan = db.scalar(
-                select(ContactPackagePlan)
+                select(ContactAccessFeePlan)
                 .where(
-                    ContactPackagePlan.package_id == package.id,
-                    ContactPackagePlan.is_active.is_(True),
+                    ContactAccessFeePlan.is_active.is_(True),
+                    ContactAccessFeePlan.id != plan.id,
                 )
                 .with_for_update()
             )
-
             if active_plan is not None:
                 active_plan.is_active = False
                 db.flush()
@@ -732,17 +763,47 @@ def update_contact_package_plan_status(
         db.refresh(plan)
         return plan
 
-    except (ContactPackageNotFoundError, ContactPackagePlanNotFoundError):
+    except ContactAccessFeePlanNotFoundError:
         db.rollback()
         raise
 
     except IntegrityError as exc:
         db.rollback()
-        raise ContactPackageConflictError from exc
+        raise ContactAccessFeePlanConflictError from exc
 
     except Exception:
         db.rollback()
         raise
+
+
+def get_listing_contact(
+    db: Session,
+    *,
+    listing_id: UUID,
+    user_id: UUID,
+) -> User:
+    listing = db.get(Listing, listing_id)
+    if listing is None:
+        raise ListingNotFoundError
+
+    now = datetime.now(UTC)
+    entitlement = db.scalar(
+        select(ContactAccess)
+        .where(
+            ContactAccess.user_id == user_id,
+            ContactAccess.listing_id == listing_id,
+            ContactAccess.expires_at > now,
+        )
+        .order_by(ContactAccess.expires_at.desc())
+    )
+    if entitlement is None:
+        raise ContactAccessUnavailableError
+
+    owner = db.get(User, listing.owner_id)
+    if owner is None:
+        raise ListingNotFoundError
+
+    return owner
 
 
 def get_payment_config(db: Session) -> PaymentConfig:
@@ -1066,8 +1127,14 @@ def confirm_payment_attempt(
         if listing is None:
             raise ListingNotFoundError
 
-        if listing.lifecycle_status != "approved_unpaid":
-            raise ListingNotEligibleError
+        if order.purchase_type == "listing_publication":
+            if listing.lifecycle_status != "approved_unpaid":
+                raise ListingNotEligibleError
+        elif order.purchase_type == "listing_contact_access":
+            if not _is_contact_access_listing_eligible(listing, datetime.now(UTC)):
+                raise ContactAccessListingNotEligibleError
+        else:
+            raise ValueError("Unsupported payment purchase type.")
 
         now = datetime.now(UTC)
 
@@ -1079,8 +1146,23 @@ def confirm_payment_attempt(
 
         order.status = "paid"
 
-        listing.lifecycle_status = "published"
-        listing.expires_at = now + timedelta(days=order.validity_days)
+        if order.purchase_type == "listing_publication":
+            if order.validity_days is None:
+                raise ValueError("Listing publication order is missing its duration.")
+            listing.lifecycle_status = "published"
+            listing.expires_at = now + timedelta(days=order.validity_days)
+        else:
+            if order.access_duration_days is None:
+                raise ValueError("Contact-access order is missing its duration.")
+            db.add(
+                ContactAccess(
+                    user_id=order.user_id,
+                    listing_id=listing.id,
+                    payment_order_id=order.id,
+                    granted_at=now,
+                    expires_at=now + timedelta(days=order.access_duration_days),
+                )
+            )
 
         audit = PaymentDecisionAudit(
             payment_attempt_id=attempt.id,
@@ -1108,6 +1190,7 @@ def confirm_payment_attempt(
         PaymentOrderNotPayableError,
         ListingNotFoundError,
         ListingNotEligibleError,
+        ContactAccessListingNotEligibleError,
         ValueError,
     ):
         db.rollback()
@@ -1493,6 +1576,7 @@ def get_payment_reconciliation(
                 order=PaymentReconciliationOrderResponse(
                     id=order.id,
                     listing_id=order.listing_id,
+                    purchase_type=order.purchase_type,
                     user_id=order.user_id,
                     status=order.status,
                     amount=order.amount,

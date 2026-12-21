@@ -7,7 +7,11 @@ from sqlalchemy.exc import IntegrityError
 from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing
 from app.modules.locations.models import Area, Neighborhood, Town
-from app.modules.payments.models import ListingFeePlan, PaymentOrder
+from app.modules.payments.models import (
+    ContactAccessFeePlan,
+    ListingFeePlan,
+    PaymentOrder,
+)
 from app.modules.users.models import User
 
 
@@ -225,3 +229,88 @@ def test_payment_order_preserves_snapshot_after_plan_deactivation(db_session):
     assert order.currency == "ETB"
     assert order.validity_days == 30
     assert order.plan_version == 1
+
+
+def test_contact_access_payment_order_can_be_created(db_session):
+    user, _, listing = create_order_dependencies(db_session)
+    fee_plan = ContactAccessFeePlan(
+        version=1,
+        amount=Decimal("79.00"),
+        currency="ETB",
+        is_active=True,
+        created_by=user.id,
+    )
+    db_session.add(fee_plan)
+    db_session.flush()
+
+    order = PaymentOrder(
+        listing_id=listing.id,
+        purchase_type="listing_contact_access",
+        user_id=user.id,
+        fee_plan_id=None,
+        contact_access_fee_plan_id=fee_plan.id,
+        plan_version=fee_plan.version,
+        amount=fee_plan.amount,
+        currency=fee_plan.currency,
+        validity_days=None,
+        access_duration_days=5,
+        status="awaiting_payment",
+        expires_at=datetime.now(UTC) + timedelta(hours=24),
+    )
+    db_session.add(order)
+    db_session.commit()
+
+    assert order.purchase_type == "listing_contact_access"
+    assert order.contact_access_fee_plan_id == fee_plan.id
+    assert order.fee_plan_id is None
+    assert order.access_duration_days == 5
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"purchase_type": "unknown"},
+        {"contact_access_fee_plan_id": None},
+        {"include_listing_fee_plan": True},
+        {"access_duration_days": 4},
+        {"access_duration_days": None},
+        {"validity_days": 30},
+    ],
+)
+def test_payment_order_rejects_conflicting_purchase_references(
+    db_session,
+    overrides,
+):
+    user, plan, listing = create_order_dependencies(db_session)
+    fee_plan = ContactAccessFeePlan(
+        version=1,
+        amount=Decimal("79.00"),
+        currency="ETB",
+        is_active=False,
+        created_by=user.id,
+    )
+    db_session.add(fee_plan)
+    db_session.flush()
+
+    values = {
+        "listing_id": listing.id,
+        "purchase_type": "listing_contact_access",
+        "user_id": user.id,
+        "fee_plan_id": None,
+        "contact_access_fee_plan_id": fee_plan.id,
+        "plan_version": 1,
+        "amount": Decimal("79.00"),
+        "currency": "ETB",
+        "validity_days": None,
+        "access_duration_days": 5,
+        "status": "awaiting_payment",
+        "expires_at": datetime.now(UTC) + timedelta(hours=24),
+    }
+
+    if overrides.pop("include_listing_fee_plan", False):
+        values["fee_plan_id"] = plan.id
+    values.update(overrides)
+    db_session.add(PaymentOrder(**values))
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()

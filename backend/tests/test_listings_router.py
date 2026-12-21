@@ -1044,6 +1044,10 @@ def test_anonymous_user_can_browse_public_listings(client, db_session):
     assert data[0]["category"]["label"] == "Mana jireenyaa"
     assert data[0]["property_type"]["label"] == "Mana"
     assert data[0]["location"]["town"]["label"] == "Shashamane"
+    assert "owner" not in data[0]
+    assert "phone_number" not in data[0]
+    assert "email" not in data[0]
+    assert owner.phone_number not in response.text
     assert data[0]["photos"] == [
         {
             "id": str(photo.id),

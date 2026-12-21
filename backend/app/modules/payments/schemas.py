@@ -44,94 +44,34 @@ class ListingFeePlanResponse(BaseModel):
     created_at: datetime
 
 
-class ContactPackageCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    code: str = Field(
-        min_length=1,
-        max_length=50,
-        pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$",
-    )
-    display_name: str = Field(min_length=1, max_length=100)
-    display_order: StrictInt = Field(default=0, ge=0)
-
-    @field_validator("display_name")
-    @classmethod
-    def normalize_display_name(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("A display name is required.")
-        return value
-
-
-class ContactPackageUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    display_name: str | None = Field(default=None, min_length=1, max_length=100)
-    display_order: StrictInt | None = Field(default=None, ge=0)
-
-    @field_validator("display_name")
-    @classmethod
-    def normalize_display_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-
-        value = value.strip()
-        if not value:
-            raise ValueError("A display name is required.")
-        return value
-
-    @model_validator(mode="after")
-    def require_mutable_fields(self):
-        if not self.model_fields_set:
-            raise ValueError("At least one package field must be provided.")
-        if "display_name" in self.model_fields_set and self.display_name is None:
-            raise ValueError("Display name cannot be null.")
-        if "display_order" in self.model_fields_set and self.display_order is None:
-            raise ValueError("Display order cannot be null.")
-        return self
-
-
-class ContactPackageResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: UUID
-    code: str
-    display_name: str
-    display_order: int
-    created_by: UUID
-    created_at: datetime
-    updated_at: datetime
-
-
-class ContactPackagePlanCreate(BaseModel):
+class ContactAccessFeePlanCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     currency: str = Field(default="ETB", pattern=r"^[A-Z]{3}$")
-    contact_slots: StrictInt = Field(gt=0)
-    access_duration_days: StrictInt = Field(gt=0)
 
 
-class ContactPackagePlanStatusUpdate(BaseModel):
+class ContactAccessFeePlanStatusUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     is_active: StrictBool
 
 
-class ContactPackagePlanResponse(BaseModel):
+class ContactAccessFeePlanResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
-    package_id: UUID
     version: int
     amount: Decimal
     currency: str
-    contact_slots: int
-    access_duration_days: int
     is_active: bool
     created_by: UUID
     created_at: datetime
+
+
+class OwnerContactResponse(BaseModel):
+    full_name: str
+    phone_number: str
 
 
 class PaymentOrderCreate(BaseModel):
@@ -145,12 +85,15 @@ class PaymentOrderResponse(BaseModel):
 
     id: UUID
     listing_id: UUID
+    purchase_type: Literal["listing_publication", "listing_contact_access"]
     user_id: UUID
-    fee_plan_id: UUID
+    fee_plan_id: UUID | None
+    contact_access_fee_plan_id: UUID | None
     plan_version: int
     amount: Decimal
     currency: str
-    validity_days: int
+    validity_days: int | None
+    access_duration_days: int | None
     status: str
     expires_at: datetime
     created_at: datetime
@@ -308,6 +251,7 @@ class PaymentReconciliationAttemptResponse(BaseModel):
 class PaymentReconciliationOrderResponse(BaseModel):
     id: UUID
     listing_id: UUID
+    purchase_type: Literal["listing_publication", "listing_contact_access"]
     user_id: UUID
     status: str
     amount: Decimal

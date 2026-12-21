@@ -28,15 +28,13 @@ from app.modules.payments.evidence_validation import (
     read_validated_payment_evidence,
 )
 from app.modules.payments.schemas import (
-    ContactPackageCreate,
-    ContactPackagePlanCreate,
-    ContactPackagePlanResponse,
-    ContactPackagePlanStatusUpdate,
-    ContactPackageResponse,
-    ContactPackageUpdate,
+    ContactAccessFeePlanCreate,
+    ContactAccessFeePlanResponse,
+    ContactAccessFeePlanStatusUpdate,
     ListingFeePlanCreate,
     ListingFeePlanResponse,
     ListingFeePlanStatusUpdate,
+    OwnerContactResponse,
     PaymentAttemptConfirm,
     PaymentAttemptCreate,
     PaymentAttemptReject,
@@ -198,157 +196,65 @@ def update_listing_fee_plan_status(
 
 
 @router.post(
-    "/admin/contact-packages",
-    response_model=ContactPackageResponse,
+    "/admin/contact-access-fee-plans",
+    response_model=ContactAccessFeePlanResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def create_contact_package(
-    payload: ContactPackageCreate,
+def create_contact_access_fee_plan(
+    payload: ContactAccessFeePlanCreate,
     db: Annotated[Session, Depends(get_db)],
     admin: Annotated[User, Depends(get_current_admin)],
 ):
     try:
-        return service.create_contact_package(
+        return service.create_contact_access_fee_plan(
             db,
-            code=payload.code,
-            display_name=payload.display_name,
-            display_order=payload.display_order,
-            admin_id=admin.id,
-        )
-
-    except service.ContactPackageConflictError:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A contact package with this code already exists.",
-        ) from None
-
-
-@router.get(
-    "/admin/contact-packages",
-    response_model=list[ContactPackageResponse],
-)
-def list_contact_packages(
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
-):
-    return service.list_contact_packages(db)
-
-
-@router.patch(
-    "/admin/contact-packages/{package_id}",
-    response_model=ContactPackageResponse,
-)
-def update_contact_package(
-    package_id: UUID,
-    payload: ContactPackageUpdate,
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
-):
-    try:
-        return service.update_contact_package(
-            db,
-            package_id=package_id,
-            display_name=payload.display_name,
-            display_order=payload.display_order,
-        )
-
-    except service.ContactPackageNotFoundError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Contact package not found.",
-        ) from None
-
-
-@router.get(
-    "/admin/contact-packages/{package_id}/plans",
-    response_model=list[ContactPackagePlanResponse],
-)
-def list_contact_package_plans(
-    package_id: UUID,
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
-):
-    try:
-        return service.list_contact_package_plans(
-            db,
-            package_id=package_id,
-        )
-
-    except service.ContactPackageNotFoundError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Contact package not found.",
-        ) from None
-
-
-@router.post(
-    "/admin/contact-packages/{package_id}/plans",
-    response_model=ContactPackagePlanResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def create_contact_package_plan(
-    package_id: UUID,
-    payload: ContactPackagePlanCreate,
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
-):
-    try:
-        return service.create_contact_package_plan(
-            db,
-            package_id=package_id,
             amount=payload.amount,
             currency=payload.currency,
-            contact_slots=payload.contact_slots,
-            access_duration_days=payload.access_duration_days,
             admin_id=admin.id,
         )
-
-    except service.ContactPackageNotFoundError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Contact package not found.",
-        ) from None
-
-    except service.ContactPackageConflictError:
+    except service.ContactAccessFeePlanConflictError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="A contact package plan conflict occurred.",
+            detail="A contact-access fee plan conflict occurred.",
         ) from None
+
+
+@router.get(
+    "/admin/contact-access-fee-plans",
+    response_model=list[ContactAccessFeePlanResponse],
+)
+def list_contact_access_fee_plans(
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    return service.list_contact_access_fee_plans(db)
 
 
 @router.patch(
-    "/admin/contact-package-plans/{plan_id}/status",
-    response_model=ContactPackagePlanResponse,
+    "/admin/contact-access-fee-plans/{plan_id}/status",
+    response_model=ContactAccessFeePlanResponse,
 )
-def update_contact_package_plan_status(
+def update_contact_access_fee_plan_status(
     plan_id: UUID,
-    payload: ContactPackagePlanStatusUpdate,
+    payload: ContactAccessFeePlanStatusUpdate,
     db: Annotated[Session, Depends(get_db)],
     admin: Annotated[User, Depends(get_current_admin)],
 ):
     try:
-        return service.update_contact_package_plan_status(
+        return service.update_contact_access_fee_plan_status(
             db,
             plan_id=plan_id,
             is_active=payload.is_active,
         )
-
-    except service.ContactPackageNotFoundError:
+    except service.ContactAccessFeePlanNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Contact package not found.",
+            detail="Contact-access fee plan not found.",
         ) from None
-
-    except service.ContactPackagePlanNotFoundError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Contact package plan not found.",
-        ) from None
-
-    except service.ContactPackageConflictError:
+    except service.ContactAccessFeePlanConflictError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="A contact package plan conflict occurred.",
+            detail="A contact-access fee plan conflict occurred.",
         ) from None
 
 
@@ -494,6 +400,89 @@ def create_payment_order(
             status_code=status.HTTP_409_CONFLICT,
             detail="This listing has a zero-fee plan and does not require payment.",
         ) from None
+
+
+@router.post(
+    "/listings/{listing_id}/contact-access/payment-orders",
+    response_model=PaymentOrderResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_contact_access_payment_order(
+    listing_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    try:
+        return service.create_contact_access_payment_order(
+            db,
+            listing_id=listing_id,
+            user_id=current_user.id,
+        )
+    except service.ListingNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from None
+    except service.ContactAccessSelfPurchaseError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You cannot purchase access to your own contact details.",
+        ) from None
+    except service.ContactAccessAlreadyAvailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "Contact access is already available.",
+                "expires_at": exc.expires_at.isoformat(),
+            },
+        ) from None
+    except service.ContactAccessListingNotEligibleError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This listing is not eligible for contact-access purchases.",
+        ) from None
+    except service.ActiveContactAccessFeePlanNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No active contact-access fee plan is available.",
+        ) from None
+    except service.PaymentConfigNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Payment configuration is unavailable.",
+        ) from None
+
+
+@router.get(
+    "/listings/{listing_id}/contact",
+    response_model=OwnerContactResponse,
+)
+def get_listing_contact(
+    listing_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    try:
+        owner = service.get_listing_contact(
+            db,
+            listing_id=listing_id,
+            user_id=current_user.id,
+        )
+    except service.ListingNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from None
+    except service.ContactAccessUnavailableError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active contact access is required for this listing.",
+        ) from None
+
+    return OwnerContactResponse(
+        full_name=owner.full_name,
+        phone_number=owner.phone_number,
+    )
 
 
 @router.post(

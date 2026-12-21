@@ -5,11 +5,16 @@ import pytest
 
 from app.modules.listings.models import Listing
 from app.modules.payments.models import (
+    ContactAccess,
+    ContactAccessFeePlan,
+    PaymentAttempt,
     PaymentConfig,
     PaymentDecisionAudit,
     PaymentMethod,
+    PaymentOrder,
 )
 from app.modules.payments.service import (
+    ContactAccessListingNotEligibleError,
     PaymentAttemptNotFoundError,
     PaymentAttemptNotPendingError,
     PaymentConfigNotFoundError,
@@ -68,6 +73,44 @@ def create_verification_dependencies(db_session):
 
     db_session.commit()
 
+    return owner, order, listing, attempt, admin
+
+
+def create_contact_verification_dependencies(db_session):
+    owner, order, method = create_attempt_dependencies(db_session)
+    listing = db_session.get(Listing, order.listing_id)
+    listing.lifecycle_status = "published"
+    listing.availability_status = "available"
+
+    admin = create_admin(db_session)
+    fee_plan = ContactAccessFeePlan(
+        version=1,
+        amount=Decimal("79.00"),
+        currency="ETB",
+        is_active=True,
+        created_by=admin.id,
+    )
+    db_session.add(fee_plan)
+    db_session.flush()
+
+    order.purchase_type = "listing_contact_access"
+    order.fee_plan_id = None
+    order.contact_access_fee_plan_id = fee_plan.id
+    order.plan_version = fee_plan.version
+    order.amount = fee_plan.amount
+    order.currency = fee_plan.currency
+    order.validity_days = None
+    order.access_duration_days = 5
+    order.status = "payment_submitted"
+
+    attempt = create_payment_attempt(
+        db_session,
+        order,
+        method,
+        claimed_amount=fee_plan.amount,
+    )
+    create_payment_config(db_session)
+    db_session.commit()
     return owner, order, listing, attempt, admin
 
 
@@ -135,6 +178,123 @@ def test_confirmation_uses_payment_order_validity_days(db_session):
     expected_minimum = before_confirmation + timedelta(days=45)
 
     assert expires_at >= expected_minimum
+
+
+def test_contact_access_confirmation_grants_five_day_access_without_publishing(
+    db_session,
+):
+    _, order, listing, attempt, admin = create_contact_verification_dependencies(
+        db_session
+    )
+    original_expiry = listing.expires_at
+    before_confirmation = datetime.now(UTC)
+
+    confirmed = confirm_payment_attempt(
+        db_session,
+        attempt_id=attempt.id,
+        verified_amount=order.amount,
+        admin_id=admin.id,
+    )
+
+    after_confirmation = datetime.now(UTC)
+    db_session.refresh(order)
+    db_session.refresh(listing)
+    entitlement = db_session.query(ContactAccess).one()
+    audit = db_session.query(PaymentDecisionAudit).one()
+
+    granted_at = entitlement.granted_at
+    expires_at = entitlement.expires_at
+    if granted_at.tzinfo is None:
+        granted_at = granted_at.replace(tzinfo=UTC)
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+
+    assert confirmed.status == "confirmed"
+    assert order.status == "paid"
+    assert entitlement.user_id == order.user_id
+    assert entitlement.listing_id == listing.id
+    assert entitlement.payment_order_id == order.id
+    assert before_confirmation <= granted_at <= after_confirmation
+    assert expires_at - granted_at == timedelta(days=5)
+    assert listing.lifecycle_status == "published"
+    assert listing.expires_at == original_expiry
+    assert audit.decision == "confirmed"
+    assert audit.verified_amount == order.amount
+    assert audit.order_status_after == "paid"
+
+
+def test_failed_contact_access_confirmation_creates_no_entitlement(db_session):
+    _, order, _, attempt, admin = create_contact_verification_dependencies(db_session)
+
+    with pytest.raises(ValueError):
+        confirm_payment_attempt(
+            db_session,
+            attempt_id=attempt.id,
+            verified_amount=Decimal("70.00"),
+            admin_id=admin.id,
+        )
+
+    db_session.refresh(attempt)
+    db_session.refresh(order)
+    assert attempt.status == "pending"
+    assert order.status == "payment_submitted"
+    assert db_session.query(ContactAccess).count() == 0
+    assert db_session.query(PaymentDecisionAudit).count() == 0
+
+
+def test_contact_access_confirmation_rolls_back_partial_fulfillment(
+    db_session,
+    monkeypatch,
+):
+    _, order, listing, attempt, admin = create_contact_verification_dependencies(
+        db_session
+    )
+
+    def fail_after_flush():
+        db_session.flush()
+        raise RuntimeError("Simulated commit failure.")
+
+    monkeypatch.setattr(db_session, "commit", fail_after_flush)
+
+    with pytest.raises(RuntimeError, match="Simulated commit failure"):
+        confirm_payment_attempt(
+            db_session,
+            attempt_id=attempt.id,
+            verified_amount=order.amount,
+            admin_id=admin.id,
+        )
+
+    db_session.expire_all()
+    assert db_session.get(PaymentAttempt, attempt.id).status == "pending"
+    assert db_session.get(PaymentOrder, order.id).status == "payment_submitted"
+    assert db_session.get(Listing, listing.id).lifecycle_status == "published"
+    assert db_session.query(ContactAccess).count() == 0
+    assert db_session.query(PaymentDecisionAudit).count() == 0
+
+
+def test_contact_access_confirmation_rejects_listing_that_is_no_longer_eligible(
+    db_session,
+):
+    _, order, listing, attempt, admin = create_contact_verification_dependencies(
+        db_session
+    )
+    listing.availability_status = "rented"
+    db_session.commit()
+
+    with pytest.raises(ContactAccessListingNotEligibleError):
+        confirm_payment_attempt(
+            db_session,
+            attempt_id=attempt.id,
+            verified_amount=order.amount,
+            admin_id=admin.id,
+        )
+
+    db_session.refresh(attempt)
+    db_session.refresh(order)
+    assert attempt.status == "pending"
+    assert order.status == "payment_submitted"
+    assert db_session.query(ContactAccess).count() == 0
+    assert db_session.query(PaymentDecisionAudit).count() == 0
 
 
 def test_confirmation_rejects_amount_mismatch_without_override(
