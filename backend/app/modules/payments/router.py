@@ -68,6 +68,7 @@ def create_listing_fee_plan(
         return service.create_listing_fee_plan(
             db,
             property_type_id=payload.property_type_id,
+            town_id=payload.town_id,
             amount=payload.amount,
             currency=payload.currency,
             validity_days=payload.validity_days,
@@ -86,6 +87,18 @@ def create_listing_fee_plan(
             detail="Cannot create a fee plan for an inactive property type.",
         ) from None
 
+    except service.TownNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Town not found.",
+        ) from None
+
+    except service.InactiveTownError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot create a fee plan for an inactive town.",
+        ) from None
+
     except service.ListingFeePlanConflictError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -102,11 +115,21 @@ def list_listing_fee_plans(
     admin: Annotated[User, Depends(get_current_admin)],
     property_type_id: UUID | None = None,
     is_active: bool | None = None,
+    town_id: UUID | None = None,
+    global_only: bool = False,
 ):
+    if town_id is not None and global_only:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="town_id and global_only cannot be used together.",
+        )
+
     return service.list_listing_fee_plans(
         db,
         property_type_id=property_type_id,
         is_active=is_active,
+        town_id=town_id,
+        global_only=global_only,
     )
 
 

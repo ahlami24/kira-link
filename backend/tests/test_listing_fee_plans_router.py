@@ -9,6 +9,7 @@ from app.core.database import get_db
 from app.core.security import create_access_token
 from app.main import app
 from app.modules.catalogue.models import PropertyCategory, PropertyType
+from app.modules.locations.models import Town
 from app.modules.payments.models import ListingFeePlan
 from app.modules.users.models import User
 
@@ -99,6 +100,133 @@ def test_admin_can_create_listing_fee_plan(client, db_session):
     assert plan is not None
     assert plan.version == 1
     assert plan.is_active is True
+    assert data["town_id"] is None
+
+
+def test_admin_can_create_town_specific_listing_fee_plan(client, db_session):
+    headers = create_admin_headers(db_session)
+    property_type = create_property_type(db_session)
+    town = Town(slug="shashamane")
+    db_session.add(town)
+    db_session.commit()
+
+    response = client.post(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        json=fee_plan_payload(property_type, town_id=str(town.id)),
+    )
+
+    assert response.status_code == 201
+    assert response.json()["town_id"] == str(town.id)
+    plan = db_session.get(ListingFeePlan, UUID(response.json()["id"]))
+    assert plan.town_id == town.id
+
+
+def test_listing_fee_plan_list_filters_town_and_explicit_global_scope(
+    client,
+    db_session,
+):
+    headers = create_admin_headers(db_session)
+    property_type = create_property_type(db_session)
+    first_town = Town(slug="shashamane")
+    second_town = Town(slug="adama")
+    db_session.add_all([first_town, second_town])
+    db_session.commit()
+
+    global_response = client.post(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        json=fee_plan_payload(property_type),
+    )
+    first_town_response = client.post(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        json=fee_plan_payload(property_type, town_id=str(first_town.id)),
+    )
+    second_town_response = client.post(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        json=fee_plan_payload(property_type, town_id=str(second_town.id)),
+    )
+    assert global_response.status_code == 201
+    assert first_town_response.status_code == 201
+    assert second_town_response.status_code == 201
+
+    all_plans = client.get(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        params={"property_type_id": str(property_type.id)},
+    )
+    first_town_plans = client.get(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        params={"town_id": str(first_town.id)},
+    )
+    global_plans = client.get(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        params={"global_only": "true"},
+    )
+
+    assert all_plans.status_code == 200
+    assert {plan["town_id"] for plan in all_plans.json()} == {
+        None,
+        str(first_town.id),
+        str(second_town.id),
+    }
+    assert first_town_plans.status_code == 200
+    assert [plan["town_id"] for plan in first_town_plans.json()] == [str(first_town.id)]
+    assert global_plans.status_code == 200
+    assert [plan["town_id"] for plan in global_plans.json()] == [None]
+
+
+def test_listing_fee_plan_list_rejects_town_and_global_filters_together(
+    client,
+    db_session,
+):
+    headers = create_admin_headers(db_session)
+    town = Town(slug="shashamane")
+    db_session.add(town)
+    db_session.commit()
+
+    response = client.get(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        params={"town_id": str(town.id), "global_only": "true"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_admin_cannot_create_plan_for_missing_or_inactive_town(
+    client,
+    db_session,
+):
+    headers = create_admin_headers(db_session)
+    property_type = create_property_type(db_session)
+    missing_town_id = UUID("00000000-0000-0000-0000-000000000001")
+
+    missing_response = client.post(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        json=fee_plan_payload(property_type, town_id=str(missing_town_id)),
+    )
+    assert missing_response.status_code == 404
+    assert missing_response.json()["detail"] == "Town not found."
+
+    inactive_town = Town(slug="inactive-town", is_active=False)
+    db_session.add(inactive_town)
+    db_session.commit()
+
+    inactive_response = client.post(
+        "/admin/listing-fee-plans",
+        headers=headers,
+        json=fee_plan_payload(property_type, town_id=str(inactive_town.id)),
+    )
+    assert inactive_response.status_code == 400
+    assert inactive_response.json()["detail"] == (
+        "Cannot create a fee plan for an inactive town."
+    )
 
 
 def test_admin_can_create_zero_fee_plan(client, db_session):

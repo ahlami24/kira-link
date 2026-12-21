@@ -2,6 +2,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.catalogue.models import PropertyCategory, PropertyType
+from app.modules.locations.models import Town
 from app.modules.payments.models import ListingFeePlan
 from app.modules.users.models import User
 
@@ -31,6 +32,13 @@ def create_admin(db_session):
     db_session.add(admin)
     db_session.flush()
     return admin
+
+
+def create_town(db_session, slug):
+    town = Town(slug=slug)
+    db_session.add(town)
+    db_session.flush()
+    return town
 
 
 def create_plan(db_session, property_type, admin, **overrides):
@@ -162,3 +170,68 @@ def test_property_type_can_have_multiple_inactive_plan_versions(db_session):
     )
 
     db_session.commit()
+
+
+def test_plan_versions_are_independent_across_global_and_town_scopes(db_session):
+    property_type = create_property_type(db_session)
+    admin = create_admin(db_session)
+    first_town = create_town(db_session, "shashamane")
+    second_town = create_town(db_session, "adama")
+
+    create_plan(db_session, property_type, admin, version=1)
+    create_plan(db_session, property_type, admin, version=1, town_id=first_town.id)
+    create_plan(db_session, property_type, admin, version=1, town_id=second_town.id)
+
+    db_session.commit()
+
+
+def test_town_specific_plan_versions_must_be_unique_within_the_same_town(
+    db_session,
+):
+    property_type = create_property_type(db_session)
+    admin = create_admin(db_session)
+    town = create_town(db_session, "shashamane")
+
+    create_plan(db_session, property_type, admin, town_id=town.id)
+    db_session.commit()
+
+    create_plan(db_session, property_type, admin, town_id=town.id)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+
+def test_active_plans_are_unique_per_global_or_town_scope(db_session):
+    property_type = create_property_type(db_session)
+    admin = create_admin(db_session)
+    first_town = create_town(db_session, "shashamane")
+    second_town = create_town(db_session, "adama")
+
+    create_plan(db_session, property_type, admin)
+    create_plan(db_session, property_type, admin, town_id=first_town.id)
+    create_plan(db_session, property_type, admin, town_id=second_town.id)
+    db_session.commit()
+
+    create_plan(
+        db_session,
+        property_type,
+        admin,
+        version=2,
+        town_id=first_town.id,
+    )
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+
+def test_town_specific_plan_restricts_town_deletion(db_session):
+    property_type = create_property_type(db_session)
+    admin = create_admin(db_session)
+    town = create_town(db_session, "shashamane")
+
+    create_plan(db_session, property_type, admin, town_id=town.id)
+    db_session.commit()
+    db_session.delete(town)
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()

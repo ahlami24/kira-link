@@ -21,6 +21,10 @@ from app.modules.payments.service import (
     PaymentConfigNotFoundError,
     ZeroFeePlanError,
     create_payment_order,
+    update_listing_fee_plan_status,
+)
+from app.modules.payments.service import (
+    create_listing_fee_plan as create_listing_fee_plan_service,
 )
 from app.modules.users.models import User
 
@@ -149,6 +153,97 @@ def test_create_payment_order_successfully(
 
     assert before + timedelta(hours=12) <= expires_at
     assert expires_at <= after + timedelta(hours=12)
+
+
+def test_create_payment_order_prefers_town_plan_and_snapshots_its_terms(
+    db_session,
+    payment_dependencies,
+):
+    user, global_plan, listing = payment_dependencies
+    area = db_session.get(Area, listing.area_id)
+    town_id = db_session.get(Neighborhood, area.neighborhood_id).town_id
+    town_plan = create_listing_fee_plan_service(
+        db_session,
+        property_type_id=global_plan.property_type_id,
+        town_id=town_id,
+        amount=Decimal("250.00"),
+        currency="ETB",
+        validity_days=60,
+        admin_id=user.id,
+    )
+
+    order = create_payment_order(
+        db_session,
+        listing_id=listing.id,
+        user_id=user.id,
+    )
+
+    assert global_plan.is_active is True
+    assert order.fee_plan_id == town_plan.id
+    assert order.plan_version == town_plan.version
+    assert order.amount == Decimal("250.00")
+    assert order.currency == "ETB"
+    assert order.validity_days == 60
+
+
+def test_create_payment_order_falls_back_to_global_plan_when_town_plan_inactive(
+    db_session,
+    payment_dependencies,
+):
+    user, global_plan, listing = payment_dependencies
+    area = db_session.get(Area, listing.area_id)
+    town_id = db_session.get(Neighborhood, area.neighborhood_id).town_id
+    town_plan = create_listing_fee_plan_service(
+        db_session,
+        property_type_id=global_plan.property_type_id,
+        town_id=town_id,
+        amount=Decimal("250.00"),
+        currency="ETB",
+        validity_days=60,
+        admin_id=user.id,
+    )
+    update_listing_fee_plan_status(
+        db_session,
+        plan_id=town_plan.id,
+        is_active=False,
+    )
+
+    order = create_payment_order(
+        db_session,
+        listing_id=listing.id,
+        user_id=user.id,
+    )
+
+    assert order.fee_plan_id == global_plan.id
+    assert order.plan_version == global_plan.version
+    assert order.amount == global_plan.amount
+    assert order.currency == global_plan.currency
+    assert order.validity_days == global_plan.validity_days
+
+
+def test_create_payment_order_does_not_fall_back_for_zero_fee_town_plan(
+    db_session,
+    payment_dependencies,
+):
+    user, global_plan, listing = payment_dependencies
+    area = db_session.get(Area, listing.area_id)
+    town_id = db_session.get(Neighborhood, area.neighborhood_id).town_id
+    create_listing_fee_plan_service(
+        db_session,
+        property_type_id=global_plan.property_type_id,
+        town_id=town_id,
+        amount=Decimal("0.00"),
+        currency="ETB",
+        validity_days=30,
+        admin_id=user.id,
+    )
+
+    with pytest.raises(ZeroFeePlanError):
+        create_payment_order(
+            db_session,
+            listing_id=listing.id,
+            user_id=user.id,
+        )
 
 
 def test_create_payment_order_rejects_nonexistent_listing(

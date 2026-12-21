@@ -36,17 +36,37 @@ class ListingFeePlan(Base):
             "validity_days > 0",
             name="ck_listing_fee_plans_validity_positive",
         ),
-        UniqueConstraint(
+        Index(
+            "uq_listing_fee_plans_global_type_version",
             "property_type_id",
             "version",
-            name="uq_listing_fee_plans_type_version",
+            unique=True,
+            postgresql_where=text("town_id IS NULL"),
+            sqlite_where=text("town_id IS NULL"),
         ),
         Index(
-            "uq_listing_fee_plans_active_type",
+            "uq_listing_fee_plans_town_type_version",
+            "property_type_id",
+            "town_id",
+            "version",
+            unique=True,
+            postgresql_where=text("town_id IS NOT NULL"),
+            sqlite_where=text("town_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_listing_fee_plans_active_global_type",
             "property_type_id",
             unique=True,
-            postgresql_where=text("is_active = true"),
-            sqlite_where=text("is_active = true"),
+            postgresql_where=text("is_active = true AND town_id IS NULL"),
+            sqlite_where=text("is_active = true AND town_id IS NULL"),
+        ),
+        Index(
+            "uq_listing_fee_plans_active_town_type",
+            "property_type_id",
+            "town_id",
+            unique=True,
+            postgresql_where=text("is_active = true AND town_id IS NOT NULL"),
+            sqlite_where=text("is_active = true AND town_id IS NOT NULL"),
         ),
     )
 
@@ -59,6 +79,11 @@ class ListingFeePlan(Base):
     property_type_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("property_types.id", ondelete="RESTRICT"),
         nullable=False,
+    )
+
+    town_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("towns.id", ondelete="RESTRICT"),
+        nullable=True,
     )
 
     version: Mapped[int] = mapped_column(

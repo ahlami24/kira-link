@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.catalogue.models import PropertyType
 from app.modules.listings.models import Listing
+from app.modules.locations.models import Area, Neighborhood, Town
 from app.modules.payments.models import (
     ContactPackage,
     ContactPackagePlan,
@@ -42,6 +43,14 @@ class PropertyTypeNotFoundError(Exception):
 
 
 class InactivePropertyTypeError(Exception):
+    pass
+
+
+class TownNotFoundError(Exception):
+    pass
+
+
+class InactiveTownError(Exception):
     pass
 
 
@@ -157,6 +166,7 @@ def create_listing_fee_plan(
     currency: str,
     validity_days: int,
     admin_id: UUID,
+    town_id: UUID | None = None,
 ) -> ListingFeePlan:
     try:
         property_type = db.scalar(
@@ -172,9 +182,30 @@ def create_listing_fee_plan(
         if not property_type.is_active:
             raise InactivePropertyTypeError
 
+        if town_id is not None:
+            town = db.scalar(
+                select(Town)
+                .where(Town.id == town_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+
+            if town is None:
+                raise TownNotFoundError
+
+            if not town.is_active:
+                raise InactiveTownError
+
+        scope_condition = (
+            ListingFeePlan.town_id.is_(None)
+            if town_id is None
+            else ListingFeePlan.town_id == town_id
+        )
+
         latest_version = db.scalar(
             select(func.max(ListingFeePlan.version)).where(
-                ListingFeePlan.property_type_id == property_type_id
+                ListingFeePlan.property_type_id == property_type_id,
+                scope_condition,
             )
         )
 
@@ -183,6 +214,7 @@ def create_listing_fee_plan(
         active_plan = db.scalar(
             select(ListingFeePlan).where(
                 ListingFeePlan.property_type_id == property_type_id,
+                scope_condition,
                 ListingFeePlan.is_active.is_(True),
             )
         )
@@ -193,6 +225,7 @@ def create_listing_fee_plan(
 
         new_plan = ListingFeePlan(
             property_type_id=property_type_id,
+            town_id=town_id,
             version=next_version,
             amount=amount,
             currency=currency,
@@ -207,7 +240,12 @@ def create_listing_fee_plan(
 
         return new_plan
 
-    except (PropertyTypeNotFoundError, InactivePropertyTypeError):
+    except (
+        PropertyTypeNotFoundError,
+        InactivePropertyTypeError,
+        TownNotFoundError,
+        InactiveTownError,
+    ):
         db.rollback()
         raise
 
@@ -292,14 +330,36 @@ def create_payment_order(
         if payment_config is None:
             raise PaymentConfigNotFoundError
 
-        fee_plan = db.scalar(
-            select(ListingFeePlan)
-            .where(
-                ListingFeePlan.property_type_id == listing.property_type_id,
-                ListingFeePlan.is_active.is_(True),
-            )
-            .with_for_update()
+        town_id = db.scalar(
+            select(Town.id)
+            .select_from(Area)
+            .join(Neighborhood, Area.neighborhood_id == Neighborhood.id)
+            .join(Town, Neighborhood.town_id == Town.id)
+            .where(Area.id == listing.area_id)
         )
+
+        fee_plan = None
+        if town_id is not None:
+            fee_plan = db.scalar(
+                select(ListingFeePlan)
+                .where(
+                    ListingFeePlan.property_type_id == listing.property_type_id,
+                    ListingFeePlan.town_id == town_id,
+                    ListingFeePlan.is_active.is_(True),
+                )
+                .with_for_update()
+            )
+
+        if fee_plan is None:
+            fee_plan = db.scalar(
+                select(ListingFeePlan)
+                .where(
+                    ListingFeePlan.property_type_id == listing.property_type_id,
+                    ListingFeePlan.town_id.is_(None),
+                    ListingFeePlan.is_active.is_(True),
+                )
+                .with_for_update()
+            )
 
         if fee_plan is None:
             raise ActiveListingFeePlanNotFoundError
@@ -348,6 +408,8 @@ def list_listing_fee_plans(
     *,
     property_type_id: UUID | None = None,
     is_active: bool | None = None,
+    town_id: UUID | None = None,
+    global_only: bool = False,
 ) -> list[ListingFeePlan]:
     query = select(ListingFeePlan)
 
@@ -356,6 +418,11 @@ def list_listing_fee_plans(
 
     if is_active is not None:
         query = query.where(ListingFeePlan.is_active.is_(is_active))
+
+    if town_id is not None:
+        query = query.where(ListingFeePlan.town_id == town_id)
+    elif global_only:
+        query = query.where(ListingFeePlan.town_id.is_(None))
 
     query = query.order_by(
         ListingFeePlan.created_at.desc(),
@@ -412,6 +479,7 @@ def update_listing_fee_plan_status(
             active_plan = db.scalar(
                 select(ListingFeePlan).where(
                     ListingFeePlan.property_type_id == plan.property_type_id,
+                    ListingFeePlan.town_id == plan.town_id,
                     ListingFeePlan.is_active.is_(True),
                 )
             )
