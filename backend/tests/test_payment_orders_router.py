@@ -16,6 +16,7 @@ from app.modules.payments.models import (
     PaymentConfig,
     PaymentOrder,
 )
+from app.modules.promotions.models import PromotionPlan, PromotionType
 from app.modules.users.models import User
 
 
@@ -216,6 +217,118 @@ def test_payment_order_rejects_client_controlled_fields(
 
     response = client.post(
         "/payment-orders",
+        headers=auth_headers(user),
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+
+def create_promotion_dependencies(db_session):
+    user, listing = create_payment_dependencies(db_session)
+    listing.lifecycle_status = "published"
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        description="Featured listing promotion.",
+        display_order=1,
+        created_by=user.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        is_active=True,
+        created_by=user.id,
+    )
+    db_session.add(plan)
+    db_session.commit()
+
+    return user, listing, plan
+
+
+def test_owner_can_create_promotion_payment_order(client, db_session):
+    user, listing, plan = create_promotion_dependencies(db_session)
+
+    response = client.post(
+        f"/listings/{listing.id}/promotion/payment-orders",
+        headers=auth_headers(user),
+        json={"promotion_plan_id": str(plan.id)},
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["listing_id"] == str(listing.id)
+    assert data["user_id"] == str(user.id)
+    assert data["purchase_type"] == "listing_promotion"
+    assert data["promotion_plan_id"] == str(plan.id)
+    assert data["promotion_duration_days"] == 7
+    assert data["plan_version"] == 1
+    assert Decimal(data["amount"]) == Decimal("50.00")
+    assert data["currency"] == "ETB"
+    assert data["status"] == "awaiting_payment"
+
+
+def test_unauthenticated_user_cannot_create_promotion_payment_order(
+    client,
+    db_session,
+):
+    _, listing, plan = create_promotion_dependencies(db_session)
+
+    response = client.post(
+        f"/listings/{listing.id}/promotion/payment-orders",
+        json={"promotion_plan_id": str(plan.id)},
+    )
+
+    assert response.status_code == 401
+
+
+def test_another_user_cannot_create_promotion_payment_order(
+    client,
+    db_session,
+):
+    _, listing, plan = create_promotion_dependencies(db_session)
+
+    another_user = create_user(db_session, "+251900000002")
+    db_session.commit()
+
+    response = client.post(
+        f"/listings/{listing.id}/promotion/payment-orders",
+        headers=auth_headers(another_user),
+        json={"promotion_plan_id": str(plan.id)},
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "extra_field",
+    [
+        {"amount": "1.00"},
+        {"currency": "USD"},
+        {"status": "paid"},
+    ],
+)
+def test_promotion_order_rejects_client_controlled_fields(
+    client,
+    db_session,
+    extra_field,
+):
+    user, listing, plan = create_promotion_dependencies(db_session)
+
+    payload = {"promotion_plan_id": str(plan.id)}
+    payload.update(extra_field)
+
+    response = client.post(
+        f"/listings/{listing.id}/promotion/payment-orders",
         headers=auth_headers(user),
         json=payload,
     )

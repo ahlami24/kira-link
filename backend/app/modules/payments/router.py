@@ -46,6 +46,7 @@ from app.modules.payments.schemas import (
     PaymentOrderResponse,
     PaymentReconciliationResponse,
     PaymentReconciliationStatus,
+    PromotionPaymentOrderCreate,
     PromotionPlanCreate,
     PromotionPlanResponse,
     PromotionPlanStatusUpdate,
@@ -348,6 +349,78 @@ def get_payment_reconciliation(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
+        ) from None
+
+
+@router.post(
+    "/listings/{listing_id}/promotion/payment-orders",
+    response_model=PaymentOrderResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_promotion_payment_order(
+    listing_id: UUID,
+    payload: PromotionPaymentOrderCreate,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    try:
+        return service.create_promotion_payment_order(
+            db,
+            listing_id=listing_id,
+            user_id=current_user.id,
+            promotion_plan_id=payload.promotion_plan_id,
+        )
+    except service.ListingNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing not found.",
+        ) from None
+    except service.PromotionListingOwnershipError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the listing owner can purchase a promotion.",
+        ) from None
+    except service.PromotionListingNotEligibleError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This listing is not eligible for promotion.",
+        ) from None
+    except service.ActiveListingPromotionExistsError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This listing already has an active promotion.",
+        ) from None
+    except service.PromotionPaymentOrderConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "An unexpired promotion payment order already exists for another plan."
+            ),
+        ) from None
+    except service.PromotionPlanNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Promotion plan not found.",
+        ) from None
+    except service.PromotionPlanInactiveError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This promotion plan is inactive.",
+        ) from None
+    except service.PromotionTypeNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Promotion type not found.",
+        ) from None
+    except service.InactivePromotionTypeError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This promotion type is inactive.",
+        ) from None
+    except service.PaymentConfigNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Payment configuration is unavailable.",
         ) from None
 
 

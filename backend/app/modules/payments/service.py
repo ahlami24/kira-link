@@ -177,6 +177,18 @@ class ActiveListingPromotionExistsError(Exception):
     pass
 
 
+class PromotionListingOwnershipError(Exception):
+    pass
+
+
+class PromotionPlanInactiveError(Exception):
+    pass
+
+
+class PromotionPaymentOrderConflictError(Exception):
+    pass
+
+
 class PendingPaymentAttemptExistsError(Exception):
     pass
 
@@ -806,6 +818,151 @@ def update_contact_access_fee_plan_status(
     except IntegrityError as exc:
         db.rollback()
         raise ContactAccessFeePlanConflictError from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def create_promotion_payment_order(
+    db: Session,
+    *,
+    listing_id: UUID,
+    user_id: UUID,
+    promotion_plan_id: UUID,
+) -> PaymentOrder:
+    try:
+        listing = db.scalar(
+            select(Listing)
+            .where(Listing.id == listing_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if listing is None:
+            raise ListingNotFoundError
+
+        if listing.owner_id != user_id:
+            raise PromotionListingOwnershipError
+
+        now = datetime.now(UTC)
+
+        if not _is_contact_access_listing_eligible(listing, now):
+            raise PromotionListingNotEligibleError
+
+        active_promotions = list(
+            db.scalars(
+                select(ListingPromotion)
+                .where(
+                    ListingPromotion.listing_id == listing_id,
+                    ListingPromotion.status == "active",
+                )
+                .with_for_update()
+            ).all()
+        )
+
+        for promotion in active_promotions:
+            expires_at = promotion.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+
+            if expires_at <= now:
+                promotion.status = "expired"
+            else:
+                raise ActiveListingPromotionExistsError
+
+        db.flush()
+
+        existing_order = db.scalar(
+            select(PaymentOrder)
+            .where(
+                PaymentOrder.purchase_type == "listing_promotion",
+                PaymentOrder.listing_id == listing_id,
+                PaymentOrder.user_id == user_id,
+                PaymentOrder.status.in_(["awaiting_payment", "payment_submitted"]),
+            )
+            .order_by(PaymentOrder.created_at.desc())
+            .with_for_update()
+        )
+
+        if existing_order is not None:
+            expires_at = existing_order.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+
+            if expires_at > now:
+                if existing_order.promotion_plan_id != promotion_plan_id:
+                    raise PromotionPaymentOrderConflictError
+
+                db.commit()
+                db.refresh(existing_order)
+                return existing_order
+
+            existing_order.status = "expired"
+            db.flush()
+
+        plan = db.scalar(
+            select(PromotionPlan)
+            .where(PromotionPlan.id == promotion_plan_id)
+            .with_for_update()
+        )
+        if plan is None:
+            raise PromotionPlanNotFoundError
+        if not plan.is_active:
+            raise PromotionPlanInactiveError
+
+        promotion_type = db.scalar(
+            select(PromotionType).where(PromotionType.id == plan.promotion_type_id)
+        )
+        if promotion_type is None:
+            raise PromotionTypeNotFoundError
+        if not promotion_type.is_active:
+            raise InactivePromotionTypeError
+
+        payment_config = db.scalar(
+            select(PaymentConfig)
+            .where(PaymentConfig.id == 1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if payment_config is None:
+            raise PaymentConfigNotFoundError
+
+        order = PaymentOrder(
+            listing_id=listing.id,
+            purchase_type="listing_promotion",
+            user_id=user_id,
+            fee_plan_id=None,
+            contact_access_fee_plan_id=None,
+            promotion_plan_id=plan.id,
+            promotion_duration_days=plan.duration_days,
+            plan_version=plan.version,
+            amount=plan.amount,
+            currency=plan.currency,
+            validity_days=None,
+            access_duration_days=None,
+            status="awaiting_payment",
+            expires_at=now + timedelta(hours=payment_config.payment_window_hours),
+        )
+        db.add(order)
+        db.commit()
+        db.refresh(order)
+        return order
+
+    except (
+        ListingNotFoundError,
+        PromotionListingOwnershipError,
+        PromotionListingNotEligibleError,
+        ActiveListingPromotionExistsError,
+        PromotionPaymentOrderConflictError,
+        PromotionPlanNotFoundError,
+        PromotionPlanInactiveError,
+        PromotionTypeNotFoundError,
+        InactivePromotionTypeError,
+        PaymentConfigNotFoundError,
+    ):
+        db.rollback()
+        raise
 
     except Exception:
         db.rollback()

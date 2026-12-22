@@ -7,6 +7,7 @@ import pytest
 from app.modules.catalogue.models import PropertyCategory, PropertyType
 from app.modules.listings.models import Listing
 from app.modules.locations.models import Area, Neighborhood, Town
+from app.modules.payments import service
 from app.modules.payments.models import (
     ListingFeePlan,
     PaymentConfig,
@@ -26,6 +27,7 @@ from app.modules.payments.service import (
 from app.modules.payments.service import (
     create_listing_fee_plan as create_listing_fee_plan_service,
 )
+from app.modules.promotions.models import ListingPromotion
 from app.modules.users.models import User
 
 
@@ -444,4 +446,196 @@ def test_create_payment_order_rejects_missing_payment_config(
             db_session,
             listing_id=listing.id,
             user_id=user.id,
+        )
+
+
+@pytest.fixture
+def promotion_payment_dependencies(db_session, payment_dependencies):
+    user, _, listing = payment_dependencies
+    admin = create_user(db_session, "+251900000099")
+    listing.lifecycle_status = "published"
+
+    promotion_type = service.create_promotion_type(
+        db_session,
+        admin_id=admin.id,
+        code="featured",
+        display_name="Featured",
+        description="Featured listing promotion.",
+        display_order=1,
+    )
+    plan = service.create_promotion_plan(
+        db_session,
+        promotion_type_id=promotion_type.id,
+        admin_id=admin.id,
+        duration_days=7,
+        amount=Decimal("50.00"),
+    )
+    db_session.commit()
+
+    return user, listing, promotion_type, plan
+
+
+def test_create_promotion_payment_order_snapshots_plan_terms(
+    db_session,
+    promotion_payment_dependencies,
+):
+    user, listing, _, plan = promotion_payment_dependencies
+
+    order = service.create_promotion_payment_order(
+        db_session,
+        listing_id=listing.id,
+        user_id=user.id,
+        promotion_plan_id=plan.id,
+    )
+
+    assert order.listing_id == listing.id
+    assert order.user_id == user.id
+    assert order.purchase_type == "listing_promotion"
+    assert order.promotion_plan_id == plan.id
+    assert order.promotion_duration_days == 7
+    assert order.plan_version == 1
+    assert order.amount == Decimal("50.00")
+    assert order.currency == "ETB"
+    assert order.validity_days is None
+    assert order.access_duration_days is None
+    assert order.status == "awaiting_payment"
+
+
+def test_promotion_order_rejects_another_owner(
+    db_session,
+    promotion_payment_dependencies,
+):
+    _, listing, _, plan = promotion_payment_dependencies
+    another_user = create_user(db_session, "+251900000002")
+    db_session.commit()
+
+    with pytest.raises(service.PromotionListingOwnershipError):
+        service.create_promotion_payment_order(
+            db_session,
+            listing_id=listing.id,
+            user_id=another_user.id,
+            promotion_plan_id=plan.id,
+        )
+
+
+def test_promotion_order_rejects_ineligible_listing(
+    db_session,
+    promotion_payment_dependencies,
+):
+    user, listing, _, plan = promotion_payment_dependencies
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    with pytest.raises(service.PromotionListingNotEligibleError):
+        service.create_promotion_payment_order(
+            db_session,
+            listing_id=listing.id,
+            user_id=user.id,
+            promotion_plan_id=plan.id,
+        )
+
+
+def test_promotion_order_rejects_inactive_plan(
+    db_session,
+    promotion_payment_dependencies,
+):
+    user, listing, _, plan = promotion_payment_dependencies
+    plan.is_active = False
+    db_session.commit()
+
+    with pytest.raises(service.PromotionPlanInactiveError):
+        service.create_promotion_payment_order(
+            db_session,
+            listing_id=listing.id,
+            user_id=user.id,
+            promotion_plan_id=plan.id,
+        )
+
+
+def test_promotion_order_reuses_existing_order_for_same_plan(
+    db_session,
+    promotion_payment_dependencies,
+):
+    user, listing, _, plan = promotion_payment_dependencies
+
+    first_order = service.create_promotion_payment_order(
+        db_session,
+        listing_id=listing.id,
+        user_id=user.id,
+        promotion_plan_id=plan.id,
+    )
+    second_order = service.create_promotion_payment_order(
+        db_session,
+        listing_id=listing.id,
+        user_id=user.id,
+        promotion_plan_id=plan.id,
+    )
+
+    assert second_order.id == first_order.id
+
+
+def test_promotion_order_rejects_different_plan_when_order_is_pending(
+    db_session,
+    promotion_payment_dependencies,
+):
+    user, listing, promotion_type, first_plan = promotion_payment_dependencies
+
+    second_plan = service.create_promotion_plan(
+        db_session,
+        promotion_type_id=promotion_type.id,
+        admin_id=first_plan.created_by,
+        duration_days=14,
+        amount=Decimal("90.00"),
+    )
+
+    service.create_promotion_payment_order(
+        db_session,
+        listing_id=listing.id,
+        user_id=user.id,
+        promotion_plan_id=first_plan.id,
+    )
+
+    with pytest.raises(service.PromotionPaymentOrderConflictError):
+        service.create_promotion_payment_order(
+            db_session,
+            listing_id=listing.id,
+            user_id=user.id,
+            promotion_plan_id=second_plan.id,
+        )
+
+
+def test_promotion_order_rejects_listing_with_active_promotion(
+    db_session,
+    promotion_payment_dependencies,
+):
+    user, listing, promotion_type, plan = promotion_payment_dependencies
+
+    order = service.create_promotion_payment_order(
+        db_session,
+        listing_id=listing.id,
+        user_id=user.id,
+        promotion_plan_id=plan.id,
+    )
+
+    started_at = datetime.now(UTC)
+    promotion = ListingPromotion(
+        listing_id=listing.id,
+        payment_order_id=order.id,
+        promotion_type_id=promotion_type.id,
+        promotion_plan_id=plan.id,
+        plan_version=plan.version,
+        duration_days=plan.duration_days,
+        started_at=started_at,
+        expires_at=started_at + timedelta(days=7),
+        status="active",
+    )
+    db_session.add(promotion)
+    db_session.commit()
+
+    with pytest.raises(service.ActiveListingPromotionExistsError):
+        service.create_promotion_payment_order(
+            db_session,
+            listing_id=listing.id,
+            user_id=user.id,
+            promotion_plan_id=plan.id,
         )
