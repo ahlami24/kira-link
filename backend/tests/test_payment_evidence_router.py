@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from uuid import UUID
 
@@ -8,11 +9,12 @@ from pypdf import PdfWriter
 from app.core.database import get_db
 from app.core.dependencies import get_storage_backend
 from app.main import app
-from app.modules.payments.models import PaymentAttempt
+from app.modules.payments.models import PaymentAttempt, PaymentOrder
 from app.modules.users.models import User
 from tests.test_payment_attempts_router import (
     auth_headers,
     create_payment_dependencies,
+    create_promotion_dependencies,
 )
 
 
@@ -60,20 +62,48 @@ def create_valid_pdf():
     return buffer.getvalue()
 
 
-def create_attempt(client, user, order, method):
+def create_attempt(client, user, order, method, claimed_amount="100.00"):
     response = client.post(
         f"/payment-orders/{order.id}/attempts",
         headers=auth_headers(user),
         json={
             "payment_method_id": str(method.id),
             "transaction_reference": "TEST-RECEIPT-001",
-            "claimed_amount": "100.00",
+            "claimed_amount": claimed_amount,
             "payer_phone": "+251911000000",
         },
     )
 
     assert response.status_code == 201, response.json()
     return response.json()["id"]
+
+
+def create_promotion_attempt(client, db_session):
+    user, listing, plan, method = create_promotion_dependencies(db_session)
+
+    order = PaymentOrder(
+        listing_id=listing.id,
+        user_id=user.id,
+        purchase_type="listing_promotion",
+        promotion_plan_id=plan.id,
+        plan_version=plan.version,
+        promotion_duration_days=plan.duration_days,
+        amount=plan.amount,
+        currency=plan.currency,
+        status="awaiting_payment",
+        expires_at=datetime.now(UTC) + timedelta(hours=24),
+    )
+    db_session.add(order)
+    db_session.commit()
+
+    attempt_id = create_attempt(
+        client,
+        user,
+        order,
+        method,
+        claimed_amount=str(plan.amount),
+    )
+    return user, attempt_id
 
 
 def create_other_user(db_session):
@@ -295,3 +325,28 @@ def test_cannot_upload_evidence_for_non_pending_attempt(client, db_session, stor
 
     assert response.status_code == 409
     assert storage.files == {}
+
+
+def test_promotion_payment_evidence_upload_and_retrieval(client, db_session, storage):
+    user, attempt_id = create_promotion_attempt(client, db_session)
+    evidence = create_valid_pdf()
+
+    upload_response = upload_evidence(
+        client,
+        attempt_id,
+        user,
+        content=evidence,
+    )
+
+    assert upload_response.status_code == 201
+    assert len(storage.files) == 1
+
+    retrieval_response = client.get(
+        f"/payment-attempts/{attempt_id}/evidence",
+        headers=auth_headers(user),
+    )
+
+    assert retrieval_response.status_code == 200
+    assert retrieval_response.content == evidence
+    assert retrieval_response.headers["content-type"] == "application/pdf"
+    assert retrieval_response.headers["cache-control"] == "private, no-store"
