@@ -26,6 +26,7 @@ from app.modules.payments.service import (
     PendingPaymentAttemptExistsError,
     submit_payment_attempt,
 )
+from app.modules.promotions.models import PromotionPlan, PromotionType
 from app.modules.users.models import User
 
 
@@ -453,3 +454,55 @@ def test_submit_payment_attempt_rejects_phone_longer_than_30_characters(
             payer_name="Test User",
             payer_phone="1" * 31,
         )
+
+
+def test_submit_payment_attempt_for_promotion_order(db_session):
+    user, order, method = create_payment_dependencies(db_session)
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        created_by=user.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        created_by=user.id,
+    )
+    db_session.add(plan)
+    db_session.flush()
+
+    order.purchase_type = "listing_promotion"
+    order.fee_plan_id = None
+    order.validity_days = None
+    order.promotion_plan_id = plan.id
+    order.promotion_duration_days = plan.duration_days
+    order.plan_version = plan.version
+    order.amount = plan.amount
+    db_session.commit()
+
+    attempt = submit_payment_attempt(
+        db_session,
+        payment_order_id=order.id,
+        user_id=user.id,
+        payment_method_id=method.id,
+        transaction_reference="PROMO-TXN-123",
+        claimed_amount=Decimal("50.00"),
+        payer_name="Test Owner",
+        payer_phone="+251900000001",
+    )
+
+    assert attempt.payment_order_id == order.id
+    assert attempt.claimed_amount == Decimal("50.00")
+    assert attempt.currency == "ETB"
+    assert attempt.status == "pending"
+
+    db_session.refresh(order)
+    assert order.purchase_type == "listing_promotion"
+    assert order.status == "payment_submitted"

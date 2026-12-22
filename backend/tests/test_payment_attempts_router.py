@@ -19,6 +19,7 @@ from app.modules.payments.models import (
     PaymentMethod,
     PaymentOrder,
 )
+from app.modules.promotions.models import PromotionPlan, PromotionType
 from app.modules.users.models import User
 
 
@@ -342,3 +343,75 @@ def test_customer_cannot_exceed_payment_attempt_limit(client, db_session):
     second_response = submit_attempt(client, order, method, user)
 
     assert second_response.status_code == 409
+
+
+def create_promotion_dependencies(db_session):
+    user, base_order, method = create_payment_dependencies(db_session)
+    listing = db_session.get(Listing, base_order.listing_id)
+    listing.lifecycle_status = "published"
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        created_by=user.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        created_by=user.id,
+    )
+    db_session.add(plan)
+    db_session.commit()
+
+    return user, listing, plan, method
+
+
+def test_customer_can_submit_promotion_payment_attempt(client, db_session):
+    user, listing, plan, method = create_promotion_dependencies(db_session)
+
+    order = PaymentOrder(
+        listing_id=listing.id,
+        user_id=user.id,
+        purchase_type="listing_promotion",
+        promotion_plan_id=plan.id,
+        plan_version=plan.version,
+        promotion_duration_days=plan.duration_days,
+        amount=plan.amount,
+        currency=plan.currency,
+        status="awaiting_payment",
+        expires_at=datetime.now(UTC) + timedelta(hours=24),
+    )
+    db_session.add(order)
+    db_session.flush()
+
+    db_session.commit()
+
+    response = client.post(
+        f"/payment-orders/{order.id}/attempts",
+        headers=auth_headers(user),
+        json={
+            "payment_method_id": str(method.id),
+            "transaction_reference": "PROMO-TXN-123",
+            "claimed_amount": "50.00",
+            "payer_name": "Test User",
+            "payer_phone": "+251911000000",
+        },
+    )
+
+    assert response.status_code == 201
+    data = response.json()
+
+    assert data["payment_order_id"] == str(order.id)
+    assert Decimal(data["claimed_amount"]) == Decimal("50.00")
+    assert data["currency"] == "ETB"
+    assert data["status"] == "pending"
+
+    db_session.refresh(order)
+    assert order.purchase_type == "listing_promotion"
+    assert order.status == "payment_submitted"
