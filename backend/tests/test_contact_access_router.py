@@ -111,6 +111,7 @@ def create_active_fee_plan(db_session, admin):
         db_session,
         amount=Decimal("79.00"),
         currency="ETB",
+        access_duration_days=5,
         admin_id=admin.id,
     )
 
@@ -170,8 +171,10 @@ def test_admin_can_create_version_and_list_contact_access_plans(client, db_sessi
     assert first_response.status_code == 201
     assert second_response.status_code == 201
     assert first_response.json()["version"] == 1
+    assert first_response.json()["access_duration_days"] == 5
     assert first_response.json()["is_active"] is True
     assert second_response.json()["version"] == 2
+    assert second_response.json()["access_duration_days"] == 5
     assert second_response.json()["is_active"] is True
     assert second_response.json()["created_by"] == str(admin.id)
 
@@ -188,6 +191,19 @@ def test_admin_can_create_version_and_list_contact_access_plans(client, db_sessi
     assert deactivated.json()["is_active"] is False
 
 
+def test_admin_can_create_plan_with_custom_access_duration(client, db_session):
+    _, _, admin, _ = create_contact_dependencies(db_session)
+
+    response = client.post(
+        "/admin/contact-access-fee-plans",
+        headers=auth_headers(admin),
+        json={"amount": "79.00", "access_duration_days": 12},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["access_duration_days"] == 12
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -195,6 +211,10 @@ def test_admin_can_create_version_and_list_contact_access_plans(client, db_sessi
         {"amount": "10.00", "currency": "usd"},
         {"amount": "10.00", "currency": "ET"},
         {"amount": "10.00", "currency": "ETB", "version": 4},
+        {"amount": "10.00", "currency": "ETB", "access_duration_days": 0},
+        {"amount": "10.00", "currency": "ETB", "access_duration_days": -1},
+        {"amount": "10.00", "currency": "ETB", "access_duration_days": 1.5},
+        {"amount": "10.00", "currency": "ETB", "access_duration_days": "3"},
     ],
 )
 def test_contact_access_plan_api_rejects_invalid_terms(

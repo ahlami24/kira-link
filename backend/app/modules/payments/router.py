@@ -210,6 +210,7 @@ def create_contact_access_fee_plan(
             db,
             amount=payload.amount,
             currency=payload.currency,
+            access_duration_days=payload.access_duration_days,
             admin_id=admin.id,
         )
     except service.ContactAccessFeePlanConflictError:

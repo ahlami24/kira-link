@@ -253,7 +253,7 @@ def test_contact_access_payment_order_can_be_created(db_session):
         amount=fee_plan.amount,
         currency=fee_plan.currency,
         validity_days=None,
-        access_duration_days=5,
+        access_duration_days=11,
         status="awaiting_payment",
         expires_at=datetime.now(UTC) + timedelta(hours=24),
     )
@@ -263,7 +263,7 @@ def test_contact_access_payment_order_can_be_created(db_session):
     assert order.purchase_type == "listing_contact_access"
     assert order.contact_access_fee_plan_id == fee_plan.id
     assert order.fee_plan_id is None
-    assert order.access_duration_days == 5
+    assert order.access_duration_days == 11
 
 
 @pytest.mark.parametrize(
@@ -272,7 +272,8 @@ def test_contact_access_payment_order_can_be_created(db_session):
         {"purchase_type": "unknown"},
         {"contact_access_fee_plan_id": None},
         {"include_listing_fee_plan": True},
-        {"access_duration_days": 4},
+        {"access_duration_days": 0},
+        {"access_duration_days": -1},
         {"access_duration_days": None},
         {"validity_days": 30},
     ],

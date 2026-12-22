@@ -176,9 +176,6 @@ class PaymentEvidenceNotFoundError(Exception):
     pass
 
 
-CONTACT_ACCESS_DURATION_DAYS = 5
-
-
 def _is_contact_access_listing_eligible(
     listing: Listing,
     now: datetime,
@@ -544,7 +541,7 @@ def create_contact_access_payment_order(
             amount=fee_plan.amount,
             currency=fee_plan.currency,
             validity_days=None,
-            access_duration_days=CONTACT_ACCESS_DURATION_DAYS,
+            access_duration_days=fee_plan.access_duration_days,
             status="awaiting_payment",
             expires_at=now + timedelta(hours=payment_config.payment_window_hours),
         )
@@ -683,6 +680,7 @@ def create_contact_access_fee_plan(
     *,
     amount: Decimal,
     currency: str,
+    access_duration_days: int,
     admin_id: UUID,
 ) -> ContactAccessFeePlan:
     try:
@@ -701,6 +699,7 @@ def create_contact_access_fee_plan(
             version=(latest_version or 0) + 1,
             amount=amount,
             currency=currency,
+            access_duration_days=access_duration_days,
             is_active=True,
             created_by=admin_id,
         )

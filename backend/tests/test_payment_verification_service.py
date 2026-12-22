@@ -223,6 +223,22 @@ def test_contact_access_confirmation_grants_five_day_access_without_publishing(
     assert audit.order_status_after == "paid"
 
 
+def test_contact_access_confirmation_uses_order_duration(db_session):
+    _, order, _, attempt, admin = create_contact_verification_dependencies(db_session)
+    order.access_duration_days = 11
+    db_session.commit()
+
+    confirm_payment_attempt(
+        db_session,
+        attempt_id=attempt.id,
+        verified_amount=order.amount,
+        admin_id=admin.id,
+    )
+
+    entitlement = db_session.query(ContactAccess).one()
+    assert entitlement.expires_at - entitlement.granted_at == timedelta(days=11)
+
+
 def test_failed_contact_access_confirmation_creates_no_entitlement(db_session):
     _, order, _, attempt, admin = create_contact_verification_dependencies(db_session)
 

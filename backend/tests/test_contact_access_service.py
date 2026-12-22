@@ -71,6 +71,7 @@ def create_fee_plan(db_session, admin, **overrides):
     values = {
         "amount": Decimal("79.00"),
         "currency": "ETB",
+        "access_duration_days": 5,
     }
     values.update(overrides)
     return service.create_contact_access_fee_plan(
@@ -89,14 +90,17 @@ def test_contact_access_fee_plans_are_versioned_and_keep_history(db_session):
         admin,
         amount=Decimal("99.00"),
         currency="USD",
+        access_duration_days=14,
     )
 
     assert first.version == 1
     assert first.amount == Decimal("79.00")
+    assert first.access_duration_days == 5
     assert first.is_active is False
     assert second.version == 2
     assert second.amount == Decimal("99.00")
     assert second.currency == "USD"
+    assert second.access_duration_days == 14
     assert second.is_active is True
     assert service.list_contact_access_fee_plans(db_session) == [second, first]
 
@@ -134,17 +138,19 @@ def test_contact_access_fee_plan_deactivation_can_leave_no_active_plan(
 
 
 @pytest.mark.parametrize(
-    ("amount", "currency"),
+    ("amount", "currency", "access_duration_days"),
     [
-        (Decimal("0.00"), "ETB"),
-        (Decimal("-1.00"), "ETB"),
-        (Decimal("10.00"), "usd"),
+        (Decimal("0.00"), "ETB", 5),
+        (Decimal("-1.00"), "ETB", 5),
+        (Decimal("10.00"), "usd", 5),
+        (Decimal("10.00"), "ETB", 0),
     ],
 )
 def test_invalid_contact_access_plan_terms_do_not_replace_active_plan(
     db_session,
     amount,
     currency,
+    access_duration_days,
 ):
     _, _, admin, _ = create_contact_dependencies(db_session)
     current_plan = create_fee_plan(db_session, admin)
@@ -155,6 +161,7 @@ def test_invalid_contact_access_plan_terms_do_not_replace_active_plan(
             admin,
             amount=amount,
             currency=currency,
+            access_duration_days=access_duration_days,
         )
 
     db_session.expire_all()
@@ -175,7 +182,7 @@ def test_missing_contact_access_plan_status_update_is_reported(db_session):
 
 def test_contact_access_payment_order_snapshots_active_plan_terms(db_session):
     _, customer, admin, listing = create_contact_dependencies(db_session)
-    first_plan = create_fee_plan(db_session, admin)
+    first_plan = create_fee_plan(db_session, admin, access_duration_days=12)
     order = service.create_contact_access_payment_order(
         db_session,
         listing_id=listing.id,
@@ -187,6 +194,7 @@ def test_contact_access_payment_order_snapshots_active_plan_terms(db_session):
         admin,
         amount=Decimal("129.00"),
         currency="USD",
+        access_duration_days=14,
     )
 
     assert order.purchase_type == "listing_contact_access"
@@ -197,7 +205,28 @@ def test_contact_access_payment_order_snapshots_active_plan_terms(db_session):
     assert order.amount == Decimal("79.00")
     assert order.currency == "ETB"
     assert order.validity_days is None
-    assert order.access_duration_days == 5
+    assert order.access_duration_days == 12
+
+
+def test_existing_order_keeps_duration_after_plan_version_changes(db_session):
+    _, customer, admin, listing = create_contact_dependencies(db_session)
+    first_plan = create_fee_plan(db_session, admin, access_duration_days=12)
+    order = service.create_contact_access_payment_order(
+        db_session,
+        listing_id=listing.id,
+        user_id=customer.id,
+    )
+
+    second_plan = create_fee_plan(
+        db_session,
+        admin,
+        access_duration_days=30,
+    )
+
+    db_session.refresh(order)
+    assert first_plan.access_duration_days == 12
+    assert second_plan.access_duration_days == 30
+    assert order.access_duration_days == 12
 
 
 def test_active_contact_entitlement_prevents_another_order(db_session):

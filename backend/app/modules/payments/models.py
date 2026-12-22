@@ -130,154 +130,6 @@ class ListingFeePlan(Base):
     )
 
 
-class ContactPackage(Base):
-    __tablename__ = "contact_packages"
-
-    __table_args__ = (
-        CheckConstraint(
-            "length(code) > 0 AND code = lower(code)",
-            name="ck_contact_packages_code_normalized",
-        ),
-        CheckConstraint(
-            "length(trim(display_name)) > 0",
-            name="ck_contact_packages_display_name_nonempty",
-        ),
-        CheckConstraint(
-            "display_order >= 0",
-            name="ck_contact_packages_display_order_nonnegative",
-        ),
-        UniqueConstraint("code", name="uq_contact_packages_code"),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
-        primary_key=True,
-        default=uuid.uuid4,
-    )
-
-    code: Mapped[str] = mapped_column(String(50), nullable=False)
-
-    display_name: Mapped[str] = mapped_column(String(100), nullable=False)
-
-    display_order: Mapped[int] = mapped_column(
-        nullable=False,
-        default=0,
-        server_default=text("0"),
-    )
-
-    created_by: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
-        nullable=False,
-    )
-
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-    )
-
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-        onupdate=func.now(),
-    )
-
-
-class ContactPackagePlan(Base):
-    __tablename__ = "contact_package_plans"
-
-    __table_args__ = (
-        CheckConstraint(
-            "version > 0",
-            name="ck_contact_package_plans_version_positive",
-        ),
-        CheckConstraint(
-            "amount > 0",
-            name="ck_contact_package_plans_amount_positive",
-        ),
-        CheckConstraint(
-            "contact_slots > 0",
-            name="ck_contact_package_plans_slots_positive",
-        ),
-        CheckConstraint(
-            "length(currency) = 3 AND currency = upper(currency)",
-            name="ck_contact_package_plans_currency_valid",
-        ),
-        CheckConstraint(
-            "currency GLOB '[A-Z][A-Z][A-Z]'",
-            name="ck_contact_package_plans_currency",
-        ).ddl_if(dialect="sqlite"),
-        CheckConstraint(
-            "currency ~ '^[A-Z]{3}$'",
-            name="ck_contact_package_plans_currency",
-        ).ddl_if(dialect="postgresql"),
-        CheckConstraint(
-            "access_duration_days > 0",
-            name="ck_contact_package_plans_duration_positive",
-        ),
-        UniqueConstraint(
-            "package_id",
-            "version",
-            name="uq_contact_package_plans_package_version",
-        ),
-        Index(
-            "uq_contact_package_plans_active_package",
-            "package_id",
-            unique=True,
-            postgresql_where=text("is_active = true"),
-            sqlite_where=text("is_active = true"),
-        ),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
-        primary_key=True,
-        default=uuid.uuid4,
-    )
-
-    package_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("contact_packages.id", ondelete="RESTRICT"),
-        nullable=False,
-    )
-
-    version: Mapped[int] = mapped_column(nullable=False)
-
-    amount: Mapped[Decimal] = mapped_column(
-        Numeric(12, 2),
-        nullable=False,
-    )
-
-    currency: Mapped[str] = mapped_column(
-        String(3),
-        nullable=False,
-        default="ETB",
-        server_default=text("'ETB'"),
-    )
-
-    contact_slots: Mapped[int] = mapped_column(nullable=False)
-
-    access_duration_days: Mapped[int] = mapped_column(nullable=False)
-
-    is_active: Mapped[bool] = mapped_column(
-        Boolean,
-        nullable=False,
-        default=True,
-        server_default=text("true"),
-    )
-
-    created_by: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
-        nullable=False,
-    )
-
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-    )
-
-
 class ContactAccessFeePlan(Base):
     __tablename__ = "contact_access_fee_plans"
 
@@ -289,6 +141,10 @@ class ContactAccessFeePlan(Base):
         CheckConstraint(
             "amount > 0",
             name="ck_contact_access_fee_plans_amount_positive",
+        ),
+        CheckConstraint(
+            "access_duration_days > 0",
+            name="ck_contact_access_fee_plans_duration_positive",
         ),
         CheckConstraint(
             "length(currency) = 3 AND currency = upper(currency)",
@@ -323,6 +179,12 @@ class ContactAccessFeePlan(Base):
     amount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2),
         nullable=False,
+    )
+
+    access_duration_days: Mapped[int] = mapped_column(
+        nullable=False,
+        default=5,
+        server_default=text("5"),
     )
 
     currency: Mapped[str] = mapped_column(
@@ -374,7 +236,6 @@ class PaymentOrder(Base):
             "AND validity_days IS NULL "
             "AND access_duration_days IS NOT NULL "
             "AND access_duration_days > 0 "
-            "AND access_duration_days = 5"
             ")",
             name="ck_payment_orders_purchase_references_valid",
         ),
