@@ -7,6 +7,7 @@ from app.modules.listings.models import Listing
 from app.modules.payments.models import (
     ContactAccess,
     ContactAccessFeePlan,
+    ListingFeePlan,
     PaymentAttempt,
     PaymentConfig,
     PaymentDecisionAudit,
@@ -14,12 +15,19 @@ from app.modules.payments.models import (
     PaymentOrder,
 )
 from app.modules.payments.service import (
+    ActiveListingPromotionExistsError,
     ContactAccessListingNotEligibleError,
     PaymentAttemptNotFoundError,
     PaymentAttemptNotPendingError,
     PaymentConfigNotFoundError,
+    PromotionListingNotEligibleError,
     confirm_payment_attempt,
     reject_payment_attempt,
+)
+from app.modules.promotions.models import (
+    ListingPromotion,
+    PromotionPlan,
+    PromotionType,
 )
 from app.modules.users.models import User
 from tests.test_payment_attempt_models import (
@@ -576,3 +584,260 @@ def test_rejection_requires_payment_configuration(db_session):
             admin_id=admin.id,
             reason="Transaction could not be verified.",
         )
+
+
+def create_promotion_verification_dependencies(db_session):
+    owner, order, method = create_attempt_dependencies(db_session)
+    admin = create_admin(db_session)
+
+    listing = db_session.get(Listing, order.listing_id)
+    listing.lifecycle_status = "published"
+    listing.availability_status = "available"
+    listing.expires_at = datetime.now(UTC) + timedelta(days=30)
+    listing.hold_expires_at = None
+
+    publication_plan = db_session.get(ListingFeePlan, order.fee_plan_id)
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        created_by=admin.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        is_active=True,
+        created_by=admin.id,
+    )
+    db_session.add(plan)
+    db_session.flush()
+
+    order.purchase_type = "listing_promotion"
+    order.fee_plan_id = None
+    order.contact_access_fee_plan_id = None
+    order.promotion_plan_id = plan.id
+    order.plan_version = plan.version
+    order.amount = plan.amount
+    order.currency = "ETB"
+    order.validity_days = None
+    order.access_duration_days = None
+    order.promotion_duration_days = plan.duration_days
+    order.status = "payment_submitted"
+
+    attempt = create_payment_attempt(
+        db_session,
+        order,
+        method,
+        claimed_amount=plan.amount,
+        currency="ETB",
+    )
+
+    create_payment_config(db_session)
+    db_session.commit()
+
+    return owner, order, listing, attempt, admin, promotion_type, plan, publication_plan
+
+
+def create_existing_listing_promotion(
+    db_session,
+    listing,
+    owner,
+    promotion_type,
+    plan,
+    publication_plan,
+    *,
+    started_at,
+    expires_at,
+):
+    previous_order = PaymentOrder(
+        listing_id=listing.id,
+        user_id=owner.id,
+        fee_plan_id=publication_plan.id,
+        plan_version=publication_plan.version,
+        amount=publication_plan.amount,
+        currency=publication_plan.currency,
+        validity_days=publication_plan.validity_days,
+        status="paid",
+        expires_at=datetime.now(UTC) + timedelta(hours=24),
+    )
+    db_session.add(previous_order)
+    db_session.flush()
+
+    promotion = ListingPromotion(
+        listing_id=listing.id,
+        payment_order_id=previous_order.id,
+        promotion_type_id=promotion_type.id,
+        promotion_plan_id=plan.id,
+        plan_version=plan.version,
+        duration_days=plan.duration_days,
+        started_at=started_at,
+        expires_at=expires_at,
+        status="active",
+    )
+    db_session.add(promotion)
+    db_session.commit()
+    return promotion
+
+
+def test_promotion_confirmation_activates_listing_promotion(db_session):
+    (
+        _,
+        order,
+        listing,
+        attempt,
+        admin,
+        promotion_type,
+        plan,
+        _,
+    ) = create_promotion_verification_dependencies(db_session)
+
+    # An already-created order must remain confirmable after plan deactivation.
+    plan.is_active = False
+    db_session.commit()
+
+    original_listing_expiry = listing.expires_at
+
+    confirmed = confirm_payment_attempt(
+        db_session,
+        attempt_id=attempt.id,
+        verified_amount=order.amount,
+        admin_id=admin.id,
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(listing)
+
+    promotion = db_session.query(ListingPromotion).one()
+
+    assert confirmed.status == "confirmed"
+    assert order.status == "paid"
+    assert promotion.listing_id == listing.id
+    assert promotion.payment_order_id == order.id
+    assert promotion.promotion_type_id == promotion_type.id
+    assert promotion.promotion_plan_id == plan.id
+    assert promotion.plan_version == order.plan_version
+    assert promotion.duration_days == order.promotion_duration_days
+    assert promotion.status == "active"
+    assert promotion.expires_at - promotion.started_at == timedelta(days=7)
+    assert listing.expires_at.replace(tzinfo=UTC) == original_listing_expiry
+    assert db_session.query(PaymentDecisionAudit).one().decision == "confirmed"
+
+
+def test_promotion_confirmation_rejects_listing_with_active_promotion(
+    db_session,
+):
+    (
+        owner,
+        order,
+        listing,
+        attempt,
+        admin,
+        promotion_type,
+        plan,
+        publication_plan,
+    ) = create_promotion_verification_dependencies(db_session)
+
+    now = datetime.now(UTC)
+    existing = create_existing_listing_promotion(
+        db_session,
+        listing,
+        owner,
+        promotion_type,
+        plan,
+        publication_plan,
+        started_at=now - timedelta(days=1),
+        expires_at=now + timedelta(days=6),
+    )
+
+    with pytest.raises(ActiveListingPromotionExistsError):
+        confirm_payment_attempt(
+            db_session,
+            attempt_id=attempt.id,
+            verified_amount=order.amount,
+            admin_id=admin.id,
+        )
+
+    db_session.refresh(attempt)
+    db_session.refresh(order)
+    db_session.refresh(existing)
+
+    assert attempt.status == "pending"
+    assert order.status == "payment_submitted"
+    assert existing.status == "active"
+    assert db_session.query(ListingPromotion).count() == 1
+    assert db_session.query(PaymentDecisionAudit).count() == 0
+
+
+def test_promotion_confirmation_expires_old_promotion_before_activation(
+    db_session,
+):
+    (
+        owner,
+        order,
+        listing,
+        attempt,
+        admin,
+        promotion_type,
+        plan,
+        publication_plan,
+    ) = create_promotion_verification_dependencies(db_session)
+
+    now = datetime.now(UTC)
+    existing = create_existing_listing_promotion(
+        db_session,
+        listing,
+        owner,
+        promotion_type,
+        plan,
+        publication_plan,
+        started_at=now - timedelta(days=8),
+        expires_at=now - timedelta(days=1),
+    )
+
+    confirm_payment_attempt(
+        db_session,
+        attempt_id=attempt.id,
+        verified_amount=order.amount,
+        admin_id=admin.id,
+    )
+
+    db_session.refresh(existing)
+
+    promotions = (
+        db_session.query(ListingPromotion).order_by(ListingPromotion.created_at).all()
+    )
+
+    assert len(promotions) == 2
+    assert existing.status == "expired"
+    assert promotions[1].status == "active"
+    assert promotions[1].payment_order_id == order.id
+
+
+def test_promotion_confirmation_rejects_ineligible_listing(db_session):
+    _, order, listing, attempt, admin, *_ = create_promotion_verification_dependencies(
+        db_session
+    )
+    listing.availability_status = "rented"
+    db_session.commit()
+
+    with pytest.raises(PromotionListingNotEligibleError):
+        confirm_payment_attempt(
+            db_session,
+            attempt_id=attempt.id,
+            verified_amount=order.amount,
+            admin_id=admin.id,
+        )
+
+    db_session.refresh(attempt)
+    db_session.refresh(order)
+
+    assert attempt.status == "pending"
+    assert order.status == "payment_submitted"
+    assert db_session.query(ListingPromotion).count() == 0
+    assert db_session.query(PaymentDecisionAudit).count() == 0

@@ -7,6 +7,7 @@ import app.modules.catalogue.models  # noqa: F401
 import app.modules.listings.models  # noqa: F401
 import app.modules.locations.models  # noqa: F401
 import app.modules.payments.models  # noqa: F401
+import app.modules.promotions.models  # noqa: F401
 from app.core.database import Base
 from app.modules.users import models  # noqa: F401
 

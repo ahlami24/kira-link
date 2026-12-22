@@ -33,6 +33,11 @@ from app.modules.payments.schemas import (
     PaymentReconciliationSummary,
     PaymentReconciliationVerificationResponse,
 )
+from app.modules.promotions.models import (
+    ListingPromotion,
+    PromotionPlan,
+    PromotionType,
+)
 from app.modules.users.models import User
 from app.shared.storage.base import StorageBackend
 
@@ -141,6 +146,34 @@ class PaymentMethodNotFoundError(Exception):
 
 
 class PaymentMethodInactiveError(Exception):
+    pass
+
+
+class PromotionTypeNotFoundError(Exception):
+    pass
+
+
+class PromotionTypeConflictError(Exception):
+    pass
+
+
+class InactivePromotionTypeError(Exception):
+    pass
+
+
+class PromotionPlanNotFoundError(Exception):
+    pass
+
+
+class PromotionPlanConflictError(Exception):
+    pass
+
+
+class PromotionListingNotEligibleError(Exception):
+    pass
+
+
+class ActiveListingPromotionExistsError(Exception):
     pass
 
 
@@ -426,6 +459,8 @@ def create_payment_order(
             access_duration_days=None,
             status="awaiting_payment",
             expires_at=now + timedelta(hours=payment_config.payment_window_hours),
+            promotion_plan_id=None,
+            promotion_duration_days=None,
         )
 
         db.add(order)
@@ -537,6 +572,8 @@ def create_contact_access_payment_order(
             user_id=user_id,
             fee_plan_id=None,
             contact_access_fee_plan_id=fee_plan.id,
+            promotion_plan_id=None,
+            promotion_duration_days=None,
             plan_version=fee_plan.version,
             amount=fee_plan.amount,
             currency=fee_plan.currency,
@@ -770,6 +807,227 @@ def update_contact_access_fee_plan_status(
         db.rollback()
         raise ContactAccessFeePlanConflictError from exc
 
+    except Exception:
+        db.rollback()
+        raise
+
+
+def create_promotion_type(
+    db: Session,
+    *,
+    code: str,
+    display_name: str,
+    description: str | None,
+    display_order: int,
+    admin_id: UUID,
+) -> PromotionType:
+    try:
+        promotion_type = PromotionType(
+            code=code,
+            display_name=display_name,
+            description=description,
+            display_order=display_order,
+            is_active=True,
+            created_by=admin_id,
+        )
+        db.add(promotion_type)
+        db.commit()
+        db.refresh(promotion_type)
+        return promotion_type
+    except IntegrityError as exc:
+        db.rollback()
+        raise PromotionTypeConflictError from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
+def list_promotion_types(
+    db: Session,
+    *,
+    is_active: bool | None = None,
+) -> list[PromotionType]:
+    statement = select(PromotionType)
+    if is_active is not None:
+        statement = statement.where(PromotionType.is_active.is_(is_active))
+    return list(
+        db.scalars(
+            statement.order_by(
+                PromotionType.display_order,
+                PromotionType.created_at,
+            )
+        ).all()
+    )
+
+
+def update_promotion_type_status(
+    db: Session,
+    *,
+    promotion_type_id: UUID,
+    is_active: bool,
+) -> PromotionType:
+    promotion_type = db.scalar(
+        select(PromotionType)
+        .where(PromotionType.id == promotion_type_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if promotion_type is None:
+        raise PromotionTypeNotFoundError
+
+    if promotion_type.is_active != is_active:
+        promotion_type.is_active = is_active
+        db.commit()
+        db.refresh(promotion_type)
+
+    return promotion_type
+
+
+def create_promotion_plan(
+    db: Session,
+    *,
+    promotion_type_id: UUID,
+    duration_days: int,
+    amount: Decimal,
+    admin_id: UUID,
+) -> PromotionPlan:
+    try:
+        promotion_type = db.scalar(
+            select(PromotionType)
+            .where(PromotionType.id == promotion_type_id)
+            .with_for_update()
+        )
+        if promotion_type is None:
+            raise PromotionTypeNotFoundError
+        if not promotion_type.is_active:
+            raise InactivePromotionTypeError
+
+        latest_version = db.scalar(
+            select(func.max(PromotionPlan.version)).where(
+                PromotionPlan.promotion_type_id == promotion_type_id
+            )
+        )
+
+        active_plan = db.scalar(
+            select(PromotionPlan)
+            .where(
+                PromotionPlan.promotion_type_id == promotion_type_id,
+                PromotionPlan.duration_days == duration_days,
+                PromotionPlan.is_active.is_(True),
+            )
+            .with_for_update()
+        )
+        if active_plan is not None:
+            active_plan.is_active = False
+            db.flush()
+
+        plan = PromotionPlan(
+            promotion_type_id=promotion_type_id,
+            version=(latest_version or 0) + 1,
+            duration_days=duration_days,
+            amount=amount,
+            currency="ETB",
+            is_active=True,
+            created_by=admin_id,
+        )
+        db.add(plan)
+        db.commit()
+        db.refresh(plan)
+        return plan
+
+    except (PromotionTypeNotFoundError, InactivePromotionTypeError):
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise PromotionPlanConflictError from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
+def list_promotion_plans(
+    db: Session,
+    *,
+    promotion_type_id: UUID | None = None,
+    is_active: bool | None = None,
+) -> list[PromotionPlan]:
+    statement = select(PromotionPlan)
+    if promotion_type_id is not None:
+        statement = statement.where(
+            PromotionPlan.promotion_type_id == promotion_type_id
+        )
+    if is_active is not None:
+        statement = statement.where(PromotionPlan.is_active.is_(is_active))
+    return list(
+        db.scalars(
+            statement.order_by(
+                PromotionPlan.promotion_type_id,
+                PromotionPlan.version.desc(),
+            )
+        ).all()
+    )
+
+
+def update_promotion_plan_status(
+    db: Session,
+    *,
+    plan_id: UUID,
+    is_active: bool,
+) -> PromotionPlan:
+    try:
+        plan = db.scalar(
+            select(PromotionPlan)
+            .where(PromotionPlan.id == plan_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if plan is None:
+            raise PromotionPlanNotFoundError
+
+        if plan.is_active == is_active:
+            return plan
+
+        if is_active:
+            promotion_type = db.scalar(
+                select(PromotionType)
+                .where(PromotionType.id == plan.promotion_type_id)
+                .with_for_update()
+            )
+            if promotion_type is None:
+                raise PromotionTypeNotFoundError
+            if not promotion_type.is_active:
+                raise InactivePromotionTypeError
+
+            active_plan = db.scalar(
+                select(PromotionPlan)
+                .where(
+                    PromotionPlan.promotion_type_id == plan.promotion_type_id,
+                    PromotionPlan.duration_days == plan.duration_days,
+                    PromotionPlan.is_active.is_(True),
+                    PromotionPlan.id != plan.id,
+                )
+                .with_for_update()
+            )
+            if active_plan is not None:
+                active_plan.is_active = False
+                db.flush()
+
+        plan.is_active = is_active
+        db.commit()
+        db.refresh(plan)
+        return plan
+
+    except (
+        PromotionPlanNotFoundError,
+        PromotionTypeNotFoundError,
+        InactivePromotionTypeError,
+    ):
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise PromotionPlanConflictError from exc
     except Exception:
         db.rollback()
         raise
@@ -1126,16 +1384,98 @@ def confirm_payment_attempt(
         if listing is None:
             raise ListingNotFoundError
 
+        now = datetime.now(UTC)
+
         if order.purchase_type == "listing_publication":
             if listing.lifecycle_status != "approved_unpaid":
                 raise ListingNotEligibleError
+
         elif order.purchase_type == "listing_contact_access":
-            if not _is_contact_access_listing_eligible(listing, datetime.now(UTC)):
+            if not _is_contact_access_listing_eligible(listing, now):
                 raise ContactAccessListingNotEligibleError
+
+        elif order.purchase_type == "listing_promotion":
+            listing_expires_at = listing.expires_at
+            if listing_expires_at is not None and listing_expires_at.tzinfo is None:
+                listing_expires_at = listing_expires_at.replace(tzinfo=UTC)
+
+            hold_expires_at = listing.hold_expires_at
+            if hold_expires_at is not None and hold_expires_at.tzinfo is None:
+                hold_expires_at = hold_expires_at.replace(tzinfo=UTC)
+
+            if (
+                listing.lifecycle_status != "published"
+                or listing.availability_status != "available"
+                or listing_expires_at is None
+                or listing_expires_at <= now
+                or (hold_expires_at is not None and hold_expires_at > now)
+            ):
+                raise PromotionListingNotEligibleError
+
+            if (
+                order.promotion_plan_id is None
+                or order.promotion_duration_days is None
+                or order.promotion_duration_days <= 0
+                or order.plan_version is None
+            ):
+                raise ValueError("Promotion order is missing its plan snapshot.")
+
+            promotion_plan = db.scalar(
+                select(PromotionPlan)
+                .where(PromotionPlan.id == order.promotion_plan_id)
+                .with_for_update()
+            )
+
+            if promotion_plan is None:
+                raise ValueError("Promotion plan does not exist.")
+
+            existing_promotion = db.scalar(
+                select(ListingPromotion).where(
+                    ListingPromotion.payment_order_id == order.id
+                )
+            )
+
+            if existing_promotion is not None:
+                raise ValueError("This payment order already activated a promotion.")
+
+            active_promotions = db.scalars(
+                select(ListingPromotion)
+                .where(
+                    ListingPromotion.listing_id == listing.id,
+                    ListingPromotion.status == "active",
+                )
+                .with_for_update()
+            ).all()
+
+            for promotion in active_promotions:
+                promotion_expires_at = promotion.expires_at
+                if promotion_expires_at.tzinfo is None:
+                    promotion_expires_at = promotion_expires_at.replace(tzinfo=UTC)
+
+                if promotion_expires_at <= now:
+                    promotion.status = "expired"
+
+            db.flush()
+
+            active_promotion = db.scalar(
+                select(ListingPromotion)
+                .where(
+                    ListingPromotion.listing_id == listing.id,
+                    ListingPromotion.status == "active",
+                )
+                .with_for_update()
+            )
+
+            if active_promotion is not None:
+                active_expires_at = active_promotion.expires_at
+                if active_expires_at.tzinfo is None:
+                    active_expires_at = active_expires_at.replace(tzinfo=UTC)
+
+                if active_expires_at > now:
+                    raise ActiveListingPromotionExistsError
+
         else:
             raise ValueError("Unsupported payment purchase type.")
-
-        now = datetime.now(UTC)
 
         attempt.status = "confirmed"
         attempt.verified_amount = verified_amount
@@ -1148,11 +1488,14 @@ def confirm_payment_attempt(
         if order.purchase_type == "listing_publication":
             if order.validity_days is None:
                 raise ValueError("Listing publication order is missing its duration.")
+
             listing.lifecycle_status = "published"
             listing.expires_at = now + timedelta(days=order.validity_days)
-        else:
+
+        elif order.purchase_type == "listing_contact_access":
             if order.access_duration_days is None:
                 raise ValueError("Contact-access order is missing its duration.")
+
             db.add(
                 ContactAccess(
                     user_id=order.user_id,
@@ -1160,6 +1503,21 @@ def confirm_payment_attempt(
                     payment_order_id=order.id,
                     granted_at=now,
                     expires_at=now + timedelta(days=order.access_duration_days),
+                )
+            )
+
+        elif order.purchase_type == "listing_promotion":
+            db.add(
+                ListingPromotion(
+                    listing_id=listing.id,
+                    payment_order_id=order.id,
+                    promotion_type_id=promotion_plan.promotion_type_id,
+                    promotion_plan_id=promotion_plan.id,
+                    plan_version=order.plan_version,
+                    duration_days=order.promotion_duration_days,
+                    started_at=now,
+                    expires_at=now + timedelta(days=order.promotion_duration_days),
+                    status="active",
                 )
             )
 
@@ -1190,6 +1548,8 @@ def confirm_payment_attempt(
         ListingNotFoundError,
         ListingNotEligibleError,
         ContactAccessListingNotEligibleError,
+        PromotionListingNotEligibleError,
+        ActiveListingPromotionExistsError,
         ValueError,
     ):
         db.rollback()

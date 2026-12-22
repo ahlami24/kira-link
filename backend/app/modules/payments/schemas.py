@@ -71,6 +71,74 @@ class ContactAccessFeePlanResponse(BaseModel):
     created_at: datetime
 
 
+class PromotionTypeCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=50, pattern=r"^[a-z][a-z0-9_]*$")
+    display_name: str = Field(min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=2000)
+    display_order: StrictInt = Field(default=0, ge=0)
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Display name cannot be blank.")
+        return value
+
+
+class PromotionTypeStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: StrictBool
+
+
+class PromotionTypeResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    code: str
+    display_name: str
+    description: str | None
+    display_order: int
+    is_active: bool
+    created_at: datetime
+
+
+class PromotionPlanCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    duration_days: StrictInt = Field(gt=0)
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+
+
+class PromotionPlanStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: StrictBool
+
+
+class PromotionPlanResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    promotion_type_id: UUID
+    version: int
+    duration_days: int
+    amount: Decimal
+    currency: str
+    is_active: bool
+    created_by: UUID
+    created_at: datetime
+
+
+class PromotionPaymentOrderCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    promotion_plan_id: UUID
+
+
 class OwnerContactResponse(BaseModel):
     full_name: str
     phone_number: str
@@ -87,10 +155,16 @@ class PaymentOrderResponse(BaseModel):
 
     id: UUID
     listing_id: UUID
-    purchase_type: Literal["listing_publication", "listing_contact_access"]
+    purchase_type: Literal[
+        "listing_publication",
+        "listing_contact_access",
+        "listing_promotion",
+    ]
     user_id: UUID
     fee_plan_id: UUID | None
     contact_access_fee_plan_id: UUID | None
+    promotion_plan_id: UUID | None
+    promotion_duration_days: int | None
     plan_version: int
     amount: Decimal
     currency: str
@@ -253,7 +327,11 @@ class PaymentReconciliationAttemptResponse(BaseModel):
 class PaymentReconciliationOrderResponse(BaseModel):
     id: UUID
     listing_id: UUID
-    purchase_type: Literal["listing_publication", "listing_contact_access"]
+    purchase_type: Literal[
+        "listing_publication",
+        "listing_contact_access",
+        "listing_promotion",
+    ]
     user_id: UUID
     status: str
     amount: Decimal

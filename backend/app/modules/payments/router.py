@@ -12,6 +12,7 @@ from fastapi import (
     status,
 )
 from pydantic import AwareDatetime
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -45,7 +46,14 @@ from app.modules.payments.schemas import (
     PaymentOrderResponse,
     PaymentReconciliationResponse,
     PaymentReconciliationStatus,
+    PromotionPlanCreate,
+    PromotionPlanResponse,
+    PromotionPlanStatusUpdate,
+    PromotionTypeCreate,
+    PromotionTypeResponse,
+    PromotionTypeStatusUpdate,
 )
+from app.modules.promotions.models import PromotionType
 from app.modules.users.models import User
 from app.shared.storage.base import StorageBackend
 
@@ -774,3 +782,192 @@ def reject_payment_attempt(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from None
+
+
+@router.post(
+    "/admin/promotion-types",
+    response_model=PromotionTypeResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_promotion_type(
+    payload: PromotionTypeCreate,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    try:
+        return service.create_promotion_type(
+            db,
+            code=payload.code,
+            display_name=payload.display_name,
+            description=payload.description,
+            display_order=payload.display_order,
+            admin_id=admin.id,
+        )
+    except service.PromotionTypeConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A promotion type with this code already exists.",
+        ) from None
+
+
+@router.get(
+    "/admin/promotion-types",
+    response_model=list[PromotionTypeResponse],
+)
+def list_admin_promotion_types(
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+    is_active: bool | None = None,
+):
+    return service.list_promotion_types(db, is_active=is_active)
+
+
+@router.patch(
+    "/admin/promotion-types/{promotion_type_id}/status",
+    response_model=PromotionTypeResponse,
+)
+def update_promotion_type_status(
+    promotion_type_id: UUID,
+    payload: PromotionTypeStatusUpdate,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    try:
+        return service.update_promotion_type_status(
+            db,
+            promotion_type_id=promotion_type_id,
+            is_active=payload.is_active,
+        )
+    except service.PromotionTypeNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Promotion type not found.",
+        ) from None
+
+
+@router.post(
+    "/admin/promotion-types/{promotion_type_id}/plans",
+    response_model=PromotionPlanResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_promotion_plan(
+    promotion_type_id: UUID,
+    payload: PromotionPlanCreate,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    try:
+        return service.create_promotion_plan(
+            db,
+            promotion_type_id=promotion_type_id,
+            duration_days=payload.duration_days,
+            amount=payload.amount,
+            admin_id=admin.id,
+        )
+    except service.PromotionTypeNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Promotion type not found.",
+        ) from None
+    except service.InactivePromotionTypeError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot create a plan for an inactive promotion type.",
+        ) from None
+    except service.PromotionPlanConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A promotion plan conflict occurred.",
+        ) from None
+
+
+@router.get(
+    "/admin/promotion-plans",
+    response_model=list[PromotionPlanResponse],
+)
+def list_admin_promotion_plans(
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+    promotion_type_id: UUID | None = None,
+    is_active: bool | None = None,
+):
+    return service.list_promotion_plans(
+        db,
+        promotion_type_id=promotion_type_id,
+        is_active=is_active,
+    )
+
+
+@router.patch(
+    "/admin/promotion-plans/{plan_id}/status",
+    response_model=PromotionPlanResponse,
+)
+def update_promotion_plan_status(
+    plan_id: UUID,
+    payload: PromotionPlanStatusUpdate,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(get_current_admin)],
+):
+    try:
+        return service.update_promotion_plan_status(
+            db,
+            plan_id=plan_id,
+            is_active=payload.is_active,
+        )
+    except service.PromotionPlanNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Promotion plan not found.",
+        ) from None
+    except service.PromotionTypeNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Promotion type not found.",
+        ) from None
+    except service.InactivePromotionTypeError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot activate a plan for an inactive promotion type.",
+        ) from None
+    except service.PromotionPlanConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A promotion plan conflict occurred.",
+        ) from None
+
+
+@router.get(
+    "/promotion-types",
+    response_model=list[PromotionTypeResponse],
+)
+def list_public_promotion_types(
+    db: Annotated[Session, Depends(get_db)],
+):
+    return service.list_promotion_types(db, is_active=True)
+
+
+@router.get(
+    "/promotion-types/{promotion_type_id}/plans",
+    response_model=list[PromotionPlanResponse],
+)
+def list_public_promotion_plans(
+    promotion_type_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+):
+    promotion_type = db.scalar(
+        select(PromotionType).where(
+            PromotionType.id == promotion_type_id,
+            PromotionType.is_active.is_(True),
+        )
+    )
+    if promotion_type is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Promotion type not found.",
+        )
+
+    return service.list_promotion_plans(
+        db,
+        promotion_type_id=promotion_type_id,
+        is_active=True,
+    )

@@ -218,7 +218,11 @@ class PaymentOrder(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "purchase_type IN ('listing_publication', 'listing_contact_access')",
+            "purchase_type IN ("
+            "'listing_publication', "
+            "'listing_contact_access', "
+            "'listing_promotion'"
+            ")",
             name="ck_payment_orders_purchase_type_valid",
         ),
         CheckConstraint(
@@ -228,7 +232,9 @@ class PaymentOrder(Base):
             "AND contact_access_fee_plan_id IS NULL "
             "AND validity_days IS NOT NULL "
             "AND validity_days > 0 "
-            "AND access_duration_days IS NULL"
+            "AND access_duration_days IS NULL "
+            "AND promotion_plan_id IS NULL "
+            "AND promotion_duration_days IS NULL "
             ") OR ("
             "purchase_type = 'listing_contact_access' "
             "AND fee_plan_id IS NULL "
@@ -236,6 +242,17 @@ class PaymentOrder(Base):
             "AND validity_days IS NULL "
             "AND access_duration_days IS NOT NULL "
             "AND access_duration_days > 0 "
+            "AND promotion_plan_id IS NULL "
+            "AND promotion_duration_days IS NULL "
+            ") OR ("
+            "purchase_type = 'listing_promotion' "
+            "AND fee_plan_id IS NULL "
+            "AND contact_access_fee_plan_id IS NULL "
+            "AND promotion_plan_id IS NOT NULL "
+            "AND validity_days IS NULL "
+            "AND access_duration_days IS NULL "
+            "AND promotion_duration_days IS NOT NULL "
+            "AND promotion_duration_days > 0 "
             ")",
             name="ck_payment_orders_purchase_references_valid",
         ),
@@ -299,6 +316,13 @@ class PaymentOrder(Base):
         ForeignKey("contact_access_fee_plans.id", ondelete="RESTRICT"),
         nullable=True,
     )
+
+    promotion_plan_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("promotion_plans.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    promotion_duration_days: Mapped[int | None] = mapped_column(nullable=True)
 
     plan_version: Mapped[int] = mapped_column(nullable=False)
 
