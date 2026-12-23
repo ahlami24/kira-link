@@ -8,7 +8,12 @@ from app.modules.catalogue.schemas import (
     PropertyCategoryCreate,
     PropertyCategoryStatusUpdate,
     PropertyCategoryUpdate,
+    PropertyFieldConfigurationUpdate,
+    PropertyFieldCreate,
+    PropertyFieldOptionCreate,
     PropertyTypeCreate,
+    PropertyTypeFieldsUpdate,
+    PropertyTypeFieldUpdate,
     PropertyTypeStatusUpdate,
     PropertyTypeUpdate,
     TranslationCreate,
@@ -16,17 +21,27 @@ from app.modules.catalogue.schemas import (
 from app.modules.catalogue.service import (
     CategoryNotFoundError,
     DuplicateCategorySlugError,
+    DuplicatePropertyFieldKeyError,
     DuplicatePropertyTypeSlugError,
     InvalidCategoryError,
+    InvalidPropertyFieldConfigurationError,
+    InvalidPropertyTypeFieldsError,
+    PropertyFieldStatusUpdate,
     PropertyTypeNotFoundError,
     create_category,
+    create_property_field,
     create_property_type,
     get_active_categories,
+    get_active_property_type_fields,
     get_active_property_types,
+    list_property_fields,
     set_category_status,
     set_property_type_status,
     update_category,
+    update_property_field_configuration,
+    update_property_field_status,
     update_property_type,
+    update_property_type_fields,
 )
 
 
@@ -868,3 +883,494 @@ def test_set_status_through_wrong_category(db_session):
             property_type.id,
             PropertyTypeStatusUpdate(is_active=False),
         )
+
+
+def test_create_property_field_with_select_options(db_session):
+    field = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="furnishing",
+            field_type="select",
+            translations=[
+                TranslationCreate(locale="en", label="Furnishing"),
+                TranslationCreate(locale="om", label="Meeshaa"),
+            ],
+            options=[
+                PropertyFieldOptionCreate(
+                    value="furnished",
+                    display_order=0,
+                    translations=[
+                        TranslationCreate(locale="en", label="Yes"),
+                        TranslationCreate(locale="om", label="Eeyyee"),
+                    ],
+                ),
+                PropertyFieldOptionCreate(
+                    value="unfurnished",
+                    display_order=1,
+                    translations=[
+                        TranslationCreate(locale="en", label="No"),
+                        TranslationCreate(locale="om", label="Lakki"),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    assert field.key == "furnishing"
+    assert field.field_type == "select"
+    assert len(field.translations) == 2
+    assert len(field.options) == 2
+
+
+def test_create_duplicate_property_field_key(db_session):
+    data = PropertyFieldCreate(
+        key="bedrooms",
+        field_type="number",
+        translations=[
+            TranslationCreate(locale="en", label="Bedrooms"),
+        ],
+    )
+
+    create_property_field(db_session, data)
+
+    with pytest.raises(DuplicatePropertyFieldKeyError):
+        create_property_field(db_session, data)
+
+
+def test_create_select_field_without_active_options_fails():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="at least one active option"):
+        PropertyFieldCreate(
+            key="bathrooms",
+            field_type="select",
+            translations=[
+                TranslationCreate(locale="en", label="Bathrooms"),
+            ],
+            options=[
+                PropertyFieldOptionCreate(
+                    value="one",
+                    is_active=False,
+                    translations=[
+                        TranslationCreate(locale="en", label="One"),
+                    ],
+                ),
+            ],
+        )
+
+
+def test_update_field_configuration_preserves_deactivated_options(db_session):
+    field = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="furnishing",
+            field_type="select",
+            translations=[
+                TranslationCreate(locale="en", label="Furnishing"),
+            ],
+            options=[
+                PropertyFieldOptionCreate(
+                    value="furnished",
+                    translations=[
+                        TranslationCreate(locale="en", label="Furnished"),
+                    ],
+                ),
+                PropertyFieldOptionCreate(
+                    value="unfurnished",
+                    translations=[
+                        TranslationCreate(locale="en", label="Unfurnished"),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    furnished = next(option for option in field.options if option.value == "furnished")
+    original_option_id = furnished.id
+
+    updated = update_property_field_configuration(
+        db_session,
+        field.id,
+        PropertyFieldConfigurationUpdate(
+            translations=[
+                TranslationCreate(locale="en", label="Furniture status"),
+                TranslationCreate(locale="am", label="የቤት ዕቃ ሁኔታ"),
+            ],
+            options=[
+                PropertyFieldOptionCreate(
+                    value="furnished",
+                    display_order=1,
+                    translations=[
+                        TranslationCreate(locale="en", label="Fully furnished"),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    assert len(updated.translations) == 2
+
+    options = {option.value: option for option in updated.options}
+
+    assert options["furnished"].id == original_option_id
+    assert options["furnished"].is_active is True
+    assert options["furnished"].translations[0].label == "Fully furnished"
+    assert options["unfurnished"].is_active is False
+
+
+def test_update_select_field_rejects_no_active_options(db_session):
+    field = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="parking",
+            field_type="select",
+            translations=[
+                TranslationCreate(locale="en", label="Parking"),
+            ],
+            options=[
+                PropertyFieldOptionCreate(
+                    value="available",
+                    translations=[
+                        TranslationCreate(locale="en", label="Available"),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    with pytest.raises(InvalidPropertyFieldConfigurationError):
+        update_property_field_configuration(
+            db_session,
+            field.id,
+            PropertyFieldConfigurationUpdate(
+                translations=[
+                    TranslationCreate(locale="en", label="Parking"),
+                ],
+                options=[
+                    PropertyFieldOptionCreate(
+                        value="available",
+                        is_active=False,
+                        translations=[
+                            TranslationCreate(locale="en", label="Available"),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+
+def test_update_property_type_fields_replaces_assignments(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+
+    bedrooms = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="bedrooms",
+            field_type="number",
+            translations=[
+                TranslationCreate(locale="en", label="Bedrooms"),
+            ],
+        ),
+    )
+    bathrooms = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="bathrooms",
+            field_type="number",
+            translations=[
+                TranslationCreate(locale="en", label="Bathrooms"),
+            ],
+        ),
+    )
+
+    update_property_type_fields(
+        db_session,
+        property_type.id,
+        PropertyTypeFieldsUpdate(
+            fields=[
+                PropertyTypeFieldUpdate(
+                    field_id=bedrooms.id,
+                    is_required=True,
+                    display_order=0,
+                ),
+                PropertyTypeFieldUpdate(
+                    field_id=bathrooms.id,
+                    is_required=False,
+                    display_order=1,
+                ),
+            ],
+        ),
+    )
+
+    result = update_property_type_fields(
+        db_session,
+        property_type.id,
+        PropertyTypeFieldsUpdate(
+            fields=[
+                PropertyTypeFieldUpdate(
+                    field_id=bedrooms.id,
+                    is_required=False,
+                    display_order=2,
+                ),
+            ],
+        ),
+    )
+
+    assignments = {item.field_id: item for item in result}
+
+    assert assignments[bedrooms.id].is_active is True
+    assert assignments[bedrooms.id].is_required is False
+    assert assignments[bathrooms.id].is_active is False
+
+
+def test_assigning_inactive_field_is_rejected(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+    field = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="bedrooms",
+            field_type="number",
+            translations=[
+                TranslationCreate(locale="en", label="Bedrooms"),
+            ],
+        ),
+    )
+
+    update_property_field_status(
+        db_session,
+        field.id,
+        PropertyFieldStatusUpdate(is_active=False),
+    )
+
+    with pytest.raises(InvalidPropertyTypeFieldsError):
+        update_property_type_fields(
+            db_session,
+            property_type.id,
+            PropertyTypeFieldsUpdate(
+                fields=[
+                    PropertyTypeFieldUpdate(
+                        field_id=field.id,
+                        is_required=True,
+                        display_order=0,
+                    ),
+                ],
+            ),
+        )
+
+
+def test_public_fields_resolve_locale_and_hide_inactive_options(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+    field = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="furnishing",
+            field_type="select",
+            translations=[
+                TranslationCreate(locale="en", label="Furnishing"),
+                TranslationCreate(locale="om", label="Meeshaa"),
+            ],
+            options=[
+                PropertyFieldOptionCreate(
+                    value="furnished",
+                    translations=[
+                        TranslationCreate(locale="en", label="Furnished"),
+                    ],
+                ),
+                PropertyFieldOptionCreate(
+                    value="unfurnished",
+                    is_active=False,
+                    translations=[
+                        TranslationCreate(locale="en", label="Unfurnished"),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    update_property_type_fields(
+        db_session,
+        property_type.id,
+        PropertyTypeFieldsUpdate(
+            fields=[
+                PropertyTypeFieldUpdate(
+                    field_id=field.id,
+                    is_required=True,
+                    display_order=0,
+                ),
+            ],
+        ),
+    )
+
+    result = get_active_property_type_fields(
+        db_session,
+        property_type.id,
+        "om",
+    )
+
+    assert len(result) == 1
+    assert result[0].key == "furnishing"
+    assert result[0].label == "Meeshaa"
+    assert result[0].is_required is True
+    assert result[0].options == [
+        {"value": "furnished", "label": "Furnished"},
+    ]
+
+
+def test_list_property_fields_includes_inactive_definitions(db_session):
+    field = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="bedrooms",
+            field_type="number",
+            translations=[
+                TranslationCreate(locale="en", label="Bedrooms"),
+            ],
+        ),
+    )
+
+    update_property_field_status(
+        db_session,
+        field.id,
+        PropertyFieldStatusUpdate(is_active=False),
+    )
+
+    result = list_property_fields(db_session)
+
+    assert len(result) == 1
+    assert result[0].id == field.id
+    assert result[0].is_active is False
+
+
+def test_public_boolean_field_returns_localized_yes_no_options(db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+    field = create_property_field(
+        db_session,
+        PropertyFieldCreate(
+            key="has_parking",
+            field_type="boolean",
+            translations=[
+                TranslationCreate(locale="en", label="Has parking?"),
+                TranslationCreate(locale="om", label="Paarkingii qaba?"),
+            ],
+            options=[
+                PropertyFieldOptionCreate(
+                    value="true",
+                    display_order=0,
+                    translations=[
+                        TranslationCreate(locale="en", label="Yes"),
+                        TranslationCreate(locale="om", label="Eeyyee"),
+                    ],
+                ),
+                PropertyFieldOptionCreate(
+                    value="false",
+                    display_order=1,
+                    translations=[
+                        TranslationCreate(locale="en", label="No"),
+                        TranslationCreate(locale="om", label="Lakki"),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    update_property_type_fields(
+        db_session,
+        property_type.id,
+        PropertyTypeFieldsUpdate(
+            fields=[
+                PropertyTypeFieldUpdate(
+                    field_id=field.id,
+                    is_required=True,
+                    display_order=0,
+                ),
+            ],
+        ),
+    )
+
+    result = get_active_property_type_fields(
+        db_session,
+        property_type.id,
+        "om",
+    )
+
+    assert len(result) == 1
+    assert result[0].key == "has_parking"
+    assert result[0].field_type == "boolean"
+    assert result[0].label == "Paarkingii qaba?"
+    assert result[0].is_required is True
+    assert result[0].options == [
+        {"value": "true", "label": "Eeyyee"},
+        {"value": "false", "label": "Lakki"},
+    ]

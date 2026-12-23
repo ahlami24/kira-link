@@ -6,7 +6,10 @@ from sqlalchemy import select
 
 from app.core.database import get_db
 from app.main import app
-from app.modules.catalogue.models import PropertyCategory, PropertyTypeRentalPeriod
+from app.modules.catalogue.models import (
+    PropertyCategory,
+    PropertyTypeRentalPeriod,
+)
 from app.modules.catalogue.schemas import (
     PropertyCategoryCreate,
     PropertyTypeCreate,
@@ -27,6 +30,33 @@ def client(db_session):
         yield test_client
 
     app.dependency_overrides.clear()
+
+
+def create_admin_headers(client, db_session):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert login.status_code == 200
+
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
 def test_register_user(client):
@@ -1766,3 +1796,258 @@ def test_list_property_type_rental_periods_returns_404_for_unknown_type(client):
     response = client.get(f"/catalogue/property-types/{uuid4()}/rental-periods")
 
     assert response.status_code == 404
+
+
+def test_admin_can_manage_property_field(client, db_session):
+    headers = create_admin_headers(client, db_session)
+
+    response = client.post(
+        "/catalogue/property-fields",
+        headers=headers,
+        json={
+            "key": "furnishing",
+            "field_type": "select",
+            "translations": [
+                {"locale": "en", "label": "Furnishing"},
+                {"locale": "om", "label": "Meeshaa"},
+            ],
+            "options": [
+                {
+                    "value": "furnished",
+                    "display_order": 0,
+                    "translations": [
+                        {"locale": "en", "label": "Furnished"},
+                    ],
+                },
+                {
+                    "value": "unfurnished",
+                    "display_order": 1,
+                    "translations": [
+                        {"locale": "en", "label": "Unfurnished"},
+                    ],
+                },
+            ],
+        },
+    )
+
+    assert response.status_code == 201
+    field = response.json()
+    assert field["key"] == "furnishing"
+    assert len(field["options"]) == 2
+
+    field_id = field["id"]
+
+    list_response = client.get(
+        "/catalogue/property-fields",
+        headers=headers,
+    )
+    assert list_response.status_code == 200
+    assert any(item["id"] == field_id for item in list_response.json())
+
+    get_response = client.get(
+        f"/catalogue/property-fields/{field_id}",
+        headers=headers,
+    )
+    assert get_response.status_code == 200
+
+    update_response = client.put(
+        f"/catalogue/property-fields/{field_id}/configuration",
+        headers=headers,
+        json={
+            "translations": [
+                {"locale": "en", "label": "Furniture status"},
+            ],
+            "options": [
+                {
+                    "value": "furnished",
+                    "display_order": 0,
+                    "translations": [
+                        {"locale": "en", "label": "Fully furnished"},
+                    ],
+                },
+            ],
+        },
+    )
+    assert update_response.status_code == 200
+    assert len(update_response.json()["options"]) == 2
+
+    status_response = client.patch(
+        f"/catalogue/property-fields/{field_id}/status",
+        headers=headers,
+        json={"is_active": False},
+    )
+    assert status_response.status_code == 200
+    assert status_response.json()["is_active"] is False
+
+
+def test_admin_can_assign_fields_and_public_endpoint_returns_localized_fields(
+    client, db_session
+):
+    headers = create_admin_headers(client, db_session)
+
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[
+                TranslationCreate(locale="en", label="Residential"),
+            ],
+        ),
+    )
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[
+                TranslationCreate(locale="en", label="Apartment"),
+            ],
+        ),
+    )
+
+    field_response = client.post(
+        "/catalogue/property-fields",
+        headers=headers,
+        json={
+            "key": "bedrooms",
+            "field_type": "number",
+            "translations": [
+                {"locale": "en", "label": "Bedrooms"},
+                {"locale": "om", "label": "Kutaa ciisichaa"},
+            ],
+        },
+    )
+    assert field_response.status_code == 201
+    field_id = field_response.json()["id"]
+
+    assignment_response = client.put(
+        f"/catalogue/property-types/{property_type.id}/fields",
+        headers=headers,
+        json={
+            "fields": [
+                {
+                    "field_id": field_id,
+                    "is_required": True,
+                    "display_order": 0,
+                    "is_active": True,
+                },
+            ],
+        },
+    )
+
+    assert assignment_response.status_code == 200
+    assert assignment_response.json()[0]["is_required"] is True
+
+    public_response = client.get(
+        f"/catalogue/property-types/{property_type.id}/fields",
+        params={"locale": "om"},
+    )
+
+    assert public_response.status_code == 200
+    assert public_response.json() == [
+        {
+            "key": "bedrooms",
+            "field_type": "number",
+            "is_required": True,
+            "display_order": 0,
+            "label": "Kutaa ciisichaa",
+            "options": [],
+        },
+    ]
+
+
+def test_property_field_admin_endpoints_require_admin(client, db_session):
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "Regular User",
+            "phone_number": "0912345679",
+            "password": "SecurePass123!",
+        },
+    )
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345679",
+            "password": "SecurePass123!",
+        },
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    response = client.get(
+        "/catalogue/property-fields",
+        headers=headers,
+    )
+    assert response.status_code == 403
+
+    response = client.post(
+        "/catalogue/property-fields",
+        headers=headers,
+        json={
+            "key": "bedrooms",
+            "field_type": "number",
+            "translations": [
+                {"locale": "en", "label": "Bedrooms"},
+            ],
+        },
+    )
+    assert response.status_code == 403
+
+
+def test_property_field_admin_endpoints_reject_unauthenticated_requests(client):
+    response = client.get("/catalogue/property-fields")
+    assert response.status_code == 401
+
+    response = client.post(
+        "/catalogue/property-fields",
+        json={
+            "key": "bedrooms",
+            "field_type": "number",
+            "translations": [
+                {"locale": "en", "label": "Bedrooms"},
+            ],
+        },
+    )
+    assert response.status_code == 401
+
+
+def test_property_field_routes_handle_not_found_and_invalid_configuration(
+    client, db_session
+):
+    headers = create_admin_headers(client, db_session)
+
+    missing_field = client.get(
+        f"/catalogue/property-fields/{uuid4()}",
+        headers=headers,
+    )
+    assert missing_field.status_code == 404
+
+    missing_type = client.put(
+        f"/catalogue/property-types/{uuid4()}/fields",
+        headers=headers,
+        json={"fields": []},
+    )
+    assert missing_type.status_code == 404
+
+    invalid_field = client.post(
+        "/catalogue/property-fields",
+        headers=headers,
+        json={
+            "key": "parking",
+            "field_type": "select",
+            "translations": [
+                {"locale": "en", "label": "Parking"},
+            ],
+            "options": [
+                {
+                    "value": "available",
+                    "is_active": False,
+                    "translations": [
+                        {"locale": "en", "label": "Available"},
+                    ],
+                },
+            ],
+        },
+    )
+    assert invalid_field.status_code == 422

@@ -4,6 +4,7 @@ from pydantic import ValidationError
 from app.modules.catalogue.schemas import (
     PropertyCategoryStatusUpdate,
     PropertyCategoryUpdate,
+    PropertyFieldCreate,
     PropertyTypeUpdate,
 )
 
@@ -116,5 +117,89 @@ def test_property_type_update_rejects_slug():
             slug="house",
             translations=[
                 {"locale": "en", "label": "Apartment"},
+            ],
+        )
+
+
+def test_boolean_field_accepts_true_and_false_options_with_translations():
+    field = PropertyFieldCreate(
+        key="has_parking",
+        field_type="boolean",
+        translations=[
+            {"locale": "en", "label": "Has parking?"},
+            {"locale": "om", "label": "Paarkingii qaba?"},
+        ],
+        options=[
+            {
+                "value": "true",
+                "translations": [
+                    {"locale": "en", "label": "Yes"},
+                    {"locale": "om", "label": "Eeyyee"},
+                ],
+            },
+            {
+                "value": "false",
+                "translations": [
+                    {"locale": "en", "label": "No"},
+                    {"locale": "om", "label": "Lakki"},
+                ],
+            },
+        ],
+    )
+
+    assert field.field_type == "boolean"
+    assert {option.value for option in field.options} == {"true", "false"}
+
+
+def test_boolean_field_rejects_missing_option():
+    with pytest.raises(ValidationError, match="exactly 'true' and 'false'"):
+        PropertyFieldCreate(
+            key="has_parking",
+            field_type="boolean",
+            translations=[{"locale": "en", "label": "Has parking?"}],
+            options=[
+                {
+                    "value": "true",
+                    "translations": [{"locale": "en", "label": "Yes"}],
+                },
+            ],
+        )
+
+
+def test_boolean_field_rejects_inactive_option():
+    with pytest.raises(ValidationError, match="Both boolean options must be active"):
+        PropertyFieldCreate(
+            key="has_parking",
+            field_type="boolean",
+            translations=[{"locale": "en", "label": "Has parking?"}],
+            options=[
+                {
+                    "value": "true",
+                    "translations": [{"locale": "en", "label": "Yes"}],
+                },
+                {
+                    "value": "false",
+                    "is_active": False,
+                    "translations": [{"locale": "en", "label": "No"}],
+                },
+            ],
+        )
+
+
+def test_boolean_field_rejects_unexpected_option_values():
+    with pytest.raises(ValidationError, match="exactly 'true' and 'false'"):
+        PropertyFieldCreate(
+            key="has_parking",
+            field_type="boolean",
+            translations=[{"locale": "en", "label": "Has parking?"}],
+            options=[
+                {
+                    "value": "yes",
+                    "translations": [{"locale": "en", "label": "Yes"}],
+                },
+                {
+                    "value": "no",
+                    "translations": [{"locale": "en", "label": "No"}],
+                },
             ],
         )

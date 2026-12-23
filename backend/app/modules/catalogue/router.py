@@ -10,29 +10,48 @@ from app.modules.catalogue.schemas import (
     PropertyCategoryResponse,
     PropertyCategoryStatusUpdate,
     PropertyCategoryUpdate,
+    PropertyFieldConfigurationUpdate,
+    PropertyFieldCreate,
+    PropertyFieldResponse,
+    PropertyFieldStatusUpdate,
     PropertyTypeCreate,
+    PropertyTypeFieldResponse,
+    PropertyTypeFieldsUpdate,
     PropertyTypeRentalPeriodResponse,
     PropertyTypeRentalPeriodsUpdate,
     PropertyTypeResponse,
     PropertyTypeStatusUpdate,
     PropertyTypeUpdate,
+    PublicPropertyTypeFieldResponse,
+    SupportedLocale,
 )
 from app.modules.catalogue.service import (
     CategoryNotFoundError,
     DuplicateCategorySlugError,
+    DuplicatePropertyFieldKeyError,
     DuplicatePropertyTypeSlugError,
     InvalidCategoryError,
+    InvalidPropertyFieldConfigurationError,
+    InvalidPropertyTypeFieldsError,
     InvalidRentalPeriodConfigurationError,
+    PropertyFieldNotFoundError,
     PropertyTypeNotFoundError,
     create_category,
+    create_property_field,
     create_property_type,
     get_active_categories,
+    get_active_property_type_fields,
     get_active_property_types,
     get_active_rental_periods,
+    get_property_field,
+    list_property_fields,
     set_category_status,
     set_property_type_status,
     update_category,
+    update_property_field_configuration,
+    update_property_field_status,
     update_property_type,
+    update_property_type_fields,
     update_property_type_rental_periods,
 )
 
@@ -242,5 +261,143 @@ def update_property_type_rental_periods_endpoint(
     except InvalidRentalPeriodConfigurationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/property-fields",
+    response_model=PropertyFieldResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_property_field_endpoint(
+    field_data: PropertyFieldCreate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return create_property_field(db, field_data)
+    except DuplicatePropertyFieldKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except InvalidPropertyFieldConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/property-fields",
+    response_model=list[PropertyFieldResponse],
+)
+def list_property_fields_endpoint(
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    return list_property_fields(db)
+
+
+@router.get(
+    "/property-fields/{field_id}",
+    response_model=PropertyFieldResponse,
+)
+def get_property_field_endpoint(
+    field_id: UUID,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return get_property_field(db, field_id)
+    except PropertyFieldNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.put(
+    "/property-fields/{field_id}/configuration",
+    response_model=PropertyFieldResponse,
+)
+def update_property_field_configuration_endpoint(
+    field_id: UUID,
+    config: PropertyFieldConfigurationUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return update_property_field_configuration(db, field_id, config)
+    except PropertyFieldNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidPropertyFieldConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.patch(
+    "/property-fields/{field_id}/status",
+    response_model=PropertyFieldResponse,
+)
+def update_property_field_status_endpoint(
+    field_id: UUID,
+    status_data: PropertyFieldStatusUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return update_property_field_status(db, field_id, status_data)
+    except PropertyFieldNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.put(
+    "/property-types/{property_type_id}/fields",
+    response_model=list[PropertyTypeFieldResponse],
+)
+def update_property_type_fields_endpoint(
+    property_type_id: UUID,
+    config: PropertyTypeFieldsUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return update_property_type_fields(db, property_type_id, config)
+    except PropertyTypeNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidPropertyTypeFieldsError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/property-types/{property_type_id}/fields",
+    response_model=list[PublicPropertyTypeFieldResponse],
+)
+def list_active_property_type_fields_endpoint(
+    property_type_id: UUID,
+    locale: SupportedLocale = "en",
+    db: Session = Depends(get_db),
+):
+    try:
+        return get_active_property_type_fields(db, property_type_id, locale)
+    except PropertyTypeNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc

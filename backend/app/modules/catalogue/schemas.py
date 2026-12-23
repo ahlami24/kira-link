@@ -206,3 +206,199 @@ class PropertyTypeRentalPeriodResponse(BaseModel):
     period: RentalPeriod
     display_order: int
     is_active: bool
+
+
+PropertyFieldType = Literal["text", "number", "boolean", "select"]
+
+
+def validate_unique_field_translations(
+    value: list[TranslationCreate],
+) -> list[TranslationCreate]:
+    locales = [item.locale for item in value]
+
+    if len(locales) != len(set(locales)):
+        raise ValueError("Each locale can only be provided once.")
+
+    return value
+
+
+class PropertyFieldOptionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    value: str = Field(min_length=1, max_length=100)
+    display_order: int = Field(default=0, ge=0)
+    is_active: bool = True
+    translations: list[TranslationCreate] = Field(min_length=1)
+
+    @field_validator("value")
+    @classmethod
+    def normalize_value(cls, value: str) -> str:
+        value = value.strip().lower()
+
+        if not re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", value):
+            raise ValueError(
+                "Option value must contain lowercase letters, numbers, "
+                "hyphens, or underscores."
+            )
+
+        return value
+
+    @field_validator("translations")
+    @classmethod
+    def check_unique_locales(
+        cls,
+        value: list[TranslationCreate],
+    ) -> list[TranslationCreate]:
+        return validate_unique_field_translations(value)
+
+
+class PropertyFieldOptionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    value: str
+    display_order: int
+    is_active: bool
+    translations: list[TranslationResponse]
+
+
+class PropertyFieldCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(min_length=1, max_length=100)
+    field_type: PropertyFieldType
+    translations: list[TranslationCreate] = Field(min_length=1)
+    options: list[PropertyFieldOptionCreate] = Field(default_factory=list)
+
+    @field_validator("key")
+    @classmethod
+    def normalize_key(cls, value: str) -> str:
+        value = value.strip().lower()
+
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", value):
+            raise ValueError(
+                "Field key must start with a letter and contain "
+                "only lowercase letters, numbers, and underscores."
+            )
+
+        return value
+
+    @field_validator("translations")
+    @classmethod
+    def check_unique_locales(
+        cls,
+        value: list[TranslationCreate],
+    ) -> list[TranslationCreate]:
+        return validate_unique_field_translations(value)
+
+    @model_validator(mode="after")
+    def validate_options(self):
+        option_values = {option.value for option in self.options}
+
+        if self.field_type == "select":
+            if not self.options:
+                raise ValueError("Select fields must have at least one option.")
+            if not any(option.is_active for option in self.options):
+                raise ValueError("Select fields must have at least one active option.")
+
+        elif self.field_type == "boolean":
+            if option_values != {"true", "false"}:
+                raise ValueError(
+                    "Boolean fields must define exactly 'true' and 'false' options."
+                )
+            if not all(option.is_active for option in self.options):
+                raise ValueError("Both boolean options must be active.")
+
+        elif self.options:
+            raise ValueError("Only select and boolean fields can have options.")
+
+        if len(option_values) != len(self.options):
+            raise ValueError("Option values must be unique within a field.")
+
+        return self
+
+
+class PropertyFieldStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: bool
+
+
+class PropertyFieldResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    key: str
+    field_type: PropertyFieldType
+    is_active: bool
+    translations: list[TranslationResponse]
+    options: list[PropertyFieldOptionResponse]
+
+
+class PropertyTypeFieldUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_id: UUID
+    is_required: bool
+    display_order: int = Field(ge=0)
+    is_active: bool = True
+
+
+class PropertyTypeFieldsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fields: list[PropertyTypeFieldUpdate]
+
+    @model_validator(mode="after")
+    def validate_unique_fields(self):
+        field_ids = [item.field_id for item in self.fields]
+
+        if len(field_ids) != len(set(field_ids)):
+            raise ValueError("A field can only be assigned once.")
+
+        return self
+
+
+class PropertyTypeFieldResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    property_type_id: UUID
+    field_id: UUID
+    is_required: bool
+    display_order: int
+    is_active: bool
+    field: PropertyFieldResponse
+
+
+class PublicPropertyTypeFieldResponse(BaseModel):
+    key: str
+    field_type: PropertyFieldType
+    is_required: bool
+    display_order: int
+    label: str
+    options: list[dict[str, str]] = Field(default_factory=list)
+
+
+class PropertyFieldConfigurationUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    translations: list[TranslationCreate] = Field(min_length=1)
+    options: list[PropertyFieldOptionCreate] = Field(default_factory=list)
+
+    @field_validator("translations")
+    @classmethod
+    def check_unique_locales(
+        cls,
+        value: list[TranslationCreate],
+    ) -> list[TranslationCreate]:
+        return validate_unique_field_translations(value)
+
+    @model_validator(mode="after")
+    def validate_unique_options(self):
+        option_values = [option.value for option in self.options]
+
+        if len(option_values) != len(set(option_values)):
+            raise ValueError("Option values must be unique within a field.")
+
+        return self
