@@ -2,7 +2,13 @@ import re
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 SupportedLocale = Literal["en", "om", "am"]
 
@@ -154,4 +160,49 @@ class PropertyTypeUpdate(BaseModel):
 class PropertyTypeStatusUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    is_active: bool
+
+
+RentalPeriod = Literal["hourly", "daily", "weekly", "monthly", "yearly"]
+
+
+class PropertyTypeRentalPeriodUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    period: RentalPeriod
+    display_order: int = Field(ge=0)
+    is_active: bool
+
+
+class PropertyTypeRentalPeriodsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    periods: list[PropertyTypeRentalPeriodUpdate] = Field(
+        min_length=5,
+        max_length=5,
+    )
+
+    @model_validator(mode="after")
+    def validate_periods(self):
+        expected = {"hourly", "daily", "weekly", "monthly", "yearly"}
+        supplied = {item.period for item in self.periods}
+
+        if supplied != expected or len(supplied) != len(self.periods):
+            raise ValueError(
+                "All five supported rental periods must be provided exactly once."
+            )
+
+        if not any(item.is_active for item in self.periods):
+            raise ValueError("At least one rental period must remain active.")
+
+        return self
+
+
+class PropertyTypeRentalPeriodResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    property_type_id: UUID
+    period: RentalPeriod
+    display_order: int
     is_active: bool

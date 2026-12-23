@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from app.core.database import get_db
 from app.main import app
-from app.modules.catalogue.models import PropertyCategory
+from app.modules.catalogue.models import PropertyCategory, PropertyTypeRentalPeriod
 from app.modules.catalogue.schemas import (
     PropertyCategoryCreate,
     PropertyTypeCreate,
@@ -1573,5 +1573,196 @@ def test_admin_cannot_change_property_type_status_through_wrong_category(
         headers=headers,
         json={"is_active": False},
     )
+
+    assert response.status_code == 404
+
+
+def test_list_property_type_rental_periods(client, db_session):
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[TranslationCreate(locale="en", label="Residential")],
+        ),
+    )
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[TranslationCreate(locale="en", label="Apartment")],
+        ),
+    )
+
+    periods = db_session.scalars(
+        select(PropertyTypeRentalPeriod).where(
+            PropertyTypeRentalPeriod.property_type_id == property_type.id
+        )
+    ).all()
+    periods_by_name = {period.period: period for period in periods}
+    periods_by_name["hourly"].is_active = False
+    periods_by_name["yearly"].display_order = 0
+    periods_by_name["daily"].display_order = 1
+    db_session.commit()
+
+    response = client.get(
+        f"/catalogue/property-types/{property_type.id}/rental-periods"
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [item["period"] for item in data] == [
+        "yearly",
+        "daily",
+        "weekly",
+        "monthly",
+    ]
+
+
+def test_admin_can_update_property_type_rental_periods(client, db_session):
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    category = create_category(
+        db_session,
+        PropertyCategoryCreate(
+            slug="residential",
+            translations=[TranslationCreate(locale="en", label="Residential")],
+        ),
+    )
+    property_type = create_property_type(
+        db_session,
+        category.id,
+        PropertyTypeCreate(
+            slug="apartment",
+            translations=[TranslationCreate(locale="en", label="Apartment")],
+        ),
+    )
+
+    response = client.put(
+        f"/catalogue/property-types/{property_type.id}/rental-periods",
+        headers=headers,
+        json={
+            "periods": [
+                {"period": "hourly", "display_order": 0, "is_active": False},
+                {"period": "daily", "display_order": 1, "is_active": True},
+                {"period": "weekly", "display_order": 2, "is_active": True},
+                {"period": "monthly", "display_order": 3, "is_active": True},
+                {"period": "yearly", "display_order": 4, "is_active": False},
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()) == 5
+
+    public_response = client.get(
+        f"/catalogue/property-types/{property_type.id}/rental-periods"
+    )
+    assert [item["period"] for item in public_response.json()] == [
+        "daily",
+        "weekly",
+        "monthly",
+    ]
+
+
+def test_regular_user_cannot_update_property_type_rental_periods(client, db_session):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Regular User",
+            "phone_number": "0912345679",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345679",
+            "password": "SecurePass123!",
+        },
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    response = client.put(
+        f"/catalogue/property-types/{uuid4()}/rental-periods",
+        headers=headers,
+        json={
+            "periods": [
+                {"period": period, "display_order": index, "is_active": True}
+                for index, period in enumerate(
+                    ["hourly", "daily", "weekly", "monthly", "yearly"]
+                )
+            ]
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_unauthenticated_user_cannot_update_property_type_rental_periods(client):
+    response = client.put(
+        f"/catalogue/property-types/{uuid4()}/rental-periods",
+        json={"periods": []},
+    )
+
+    assert response.status_code == 401
+
+
+def test_update_property_type_rental_periods_rejects_missing_periods(
+    client, db_session
+):
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    admin = db_session.scalar(select(User).where(User.phone_number == "+251912345678"))
+    admin.is_admin = True
+    db_session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    response = client.put(
+        f"/catalogue/property-types/{uuid4()}/rental-periods",
+        headers=headers,
+        json={"periods": [{"period": "daily", "display_order": 0, "is_active": True}]},
+    )
+
+    assert response.status_code == 422
+
+
+def test_list_property_type_rental_periods_returns_404_for_unknown_type(client):
+    response = client.get(f"/catalogue/property-types/{uuid4()}/rental-periods")
 
     assert response.status_code == 404

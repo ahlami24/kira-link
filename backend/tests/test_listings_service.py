@@ -11,6 +11,7 @@ from app.modules.catalogue.models import (
     CategoryTranslation,
     PropertyCategory,
     PropertyType,
+    PropertyTypeRentalPeriod,
     PropertyTypeTranslation,
 )
 from app.modules.listings.models import (
@@ -27,6 +28,7 @@ from app.modules.listings.service import (
     InvalidListingReviewReasonError,
     InvalidListingRevisionReviewReasonError,
     InvalidPropertyTypeError,
+    InvalidRentalPeriodError,
     InvalidSeatingCapacityError,
     ListingAvailabilityStateConflictError,
     ListingNotFoundError,
@@ -116,6 +118,20 @@ def create_listing_dependencies(
     )
 
     db_session.add_all([property_type, neighborhood])
+    db_session.flush()
+    db_session.add_all(
+        [
+            PropertyTypeRentalPeriod(
+                property_type_id=property_type.id,
+                period=period,
+                display_order=order,
+                is_active=True,
+            )
+            for order, period in enumerate(
+                ("hourly", "daily", "weekly", "monthly", "yearly")
+            )
+        ]
+    )
     db_session.flush()
 
     area = Area(
@@ -2652,3 +2668,183 @@ def test_get_public_listings_rejects_missing_category_translation(db_session):
 
     with pytest.raises(MissingTranslationError):
         get_public_listings(db_session, "om")
+
+
+def test_create_listing_rejects_inactive_rental_period(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+
+    period = db_session.scalar(
+        select(PropertyTypeRentalPeriod).where(
+            PropertyTypeRentalPeriod.property_type_id == property_type.id,
+            PropertyTypeRentalPeriod.period == "monthly",
+        )
+    )
+    period.is_active = False
+    db_session.flush()
+
+    with pytest.raises(InvalidRentalPeriodError):
+        create_listing(
+            db_session,
+            owner.id,
+            create_listing_data(property_type, area),
+        )
+
+
+def test_update_listing_rejects_inactive_rental_period(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+
+    period = db_session.scalar(
+        select(PropertyTypeRentalPeriod).where(
+            PropertyTypeRentalPeriod.property_type_id == property_type.id,
+            PropertyTypeRentalPeriod.period == "weekly",
+        )
+    )
+    period.is_active = False
+    db_session.flush()
+
+    with pytest.raises(InvalidRentalPeriodError):
+        update_listing(
+            db_session,
+            listing.id,
+            owner.id,
+            ListingUpdate(rent_period="weekly"),
+        )
+
+
+def test_unrelated_listing_update_allows_historical_inactive_period(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+
+    period = db_session.scalar(
+        select(PropertyTypeRentalPeriod).where(
+            PropertyTypeRentalPeriod.property_type_id == property_type.id,
+            PropertyTypeRentalPeriod.period == "monthly",
+        )
+    )
+    period.is_active = False
+    db_session.flush()
+
+    updated = update_listing(
+        db_session,
+        listing.id,
+        owner.id,
+        ListingUpdate(title="Updated historical listing"),
+    )
+
+    assert updated.title == "Updated historical listing"
+    assert updated.rent_period == "monthly"
+
+
+def test_update_listing_validates_period_when_property_type_changes(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+
+    new_property_type = PropertyType(
+        category_id=property_type.category_id,
+        slug="another-property",
+        is_active=True,
+    )
+    db_session.add(new_property_type)
+    db_session.flush()
+
+    db_session.add_all(
+        [
+            PropertyTypeRentalPeriod(
+                property_type_id=new_property_type.id,
+                period=period,
+                display_order=order,
+                is_active=period != "monthly",
+            )
+            for order, period in enumerate(
+                ("hourly", "daily", "weekly", "monthly", "yearly")
+            )
+        ]
+    )
+    db_session.flush()
+
+    with pytest.raises(InvalidRentalPeriodError):
+        update_listing(
+            db_session,
+            listing.id,
+            owner.id,
+            ListingUpdate(property_type_id=new_property_type.id),
+        )
+
+
+def test_submit_listing_revision_rejects_newly_inactive_period(db_session):
+    owner, property_type, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    update_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+        ListingUpdate(title="Proposed title"),
+    )
+
+    period = db_session.scalar(
+        select(PropertyTypeRentalPeriod).where(
+            PropertyTypeRentalPeriod.property_type_id == property_type.id,
+            PropertyTypeRentalPeriod.period == "monthly",
+        )
+    )
+    period.is_active = False
+    db_session.flush()
+
+    with pytest.raises(InvalidRentalPeriodError):
+        submit_listing_revision(
+            db_session,
+            listing.id,
+            owner.id,
+            revision.id,
+        )
+
+
+def test_approve_listing_revision_rejects_newly_inactive_period(db_session):
+    owner, property_type, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    update_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+        ListingUpdate(title="Proposed title"),
+    )
+    submit_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+    )
+
+    period = db_session.scalar(
+        select(PropertyTypeRentalPeriod).where(
+            PropertyTypeRentalPeriod.property_type_id == property_type.id,
+            PropertyTypeRentalPeriod.period == "monthly",
+        )
+    )
+    period.is_active = False
+    db_session.flush()
+
+    with pytest.raises(InvalidRentalPeriodError):
+        approve_listing_revision(
+            db_session,
+            listing.id,
+            revision.id,
+            owner.id,
+        )

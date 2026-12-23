@@ -9,7 +9,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
-from app.modules.catalogue.models import PropertyCategory, PropertyType
+from app.modules.catalogue.models import (
+    PropertyCategory,
+    PropertyType,
+    PropertyTypeRentalPeriod,
+)
 from app.modules.listings.models import (
     Listing,
     ListingPhoto,
@@ -38,6 +42,10 @@ logger = logging.getLogger(__name__)
 
 
 class InvalidPropertyTypeError(Exception):
+    pass
+
+
+class InvalidRentalPeriodError(Exception):
     pass
 
 
@@ -154,6 +162,11 @@ def _validate_listing_snapshot(db: Session, snapshot: dict) -> ListingCreate:
     normalized_snapshot.setdefault("description_locale", "om")
     listing_data = ListingCreate(**normalized_snapshot)
     property_type = _get_active_property_type(db, listing_data.property_type_id)
+    _validate_rental_period(
+        db,
+        listing_data.property_type_id,
+        listing_data.rent_period,
+    )
     _get_active_area(db, listing_data.area_id)
 
     if (
@@ -861,6 +874,11 @@ def create_listing(
     listing_data: ListingCreate,
 ) -> Listing:
     property_type = _get_active_property_type(db, listing_data.property_type_id)
+    _validate_rental_period(
+        db,
+        listing_data.property_type_id,
+        listing_data.rent_period,
+    )
     area = _get_active_area(db, listing_data.area_id)
 
     if (
@@ -912,6 +930,25 @@ def _get_active_property_type(
     return property_type
 
 
+def _validate_rental_period(
+    db: Session,
+    property_type_id: UUID,
+    rent_period: str,
+) -> None:
+    is_allowed = db.scalar(
+        select(PropertyTypeRentalPeriod.id).where(
+            PropertyTypeRentalPeriod.property_type_id == property_type_id,
+            PropertyTypeRentalPeriod.period == rent_period,
+            PropertyTypeRentalPeriod.is_active.is_(True),
+        )
+    )
+
+    if is_allowed is None:
+        raise InvalidRentalPeriodError(
+            "Rental period is not enabled for this property type."
+        )
+
+
 def _get_active_area(db: Session, area_id: UUID) -> Area:
     area = db.scalar(
         select(Area)
@@ -959,6 +996,7 @@ def update_listing(
             "property_type_id",
             listing.property_type_id,
         )
+
         if "property_type_id" in updates or "seating_capacity" in updates:
             property_type = _get_active_property_type(
                 db,
@@ -975,6 +1013,17 @@ def update_listing(
                 raise InvalidSeatingCapacityError(
                     "Seating capacity is only allowed for halls."
                 )
+
+        if "property_type_id" in updates or "rent_period" in updates:
+            effective_rent_period = updates.get(
+                "rent_period",
+                listing.rent_period,
+            )
+            _validate_rental_period(
+                db,
+                effective_property_type_id,
+                effective_rent_period,
+            )
 
         if "area_id" in updates:
             _get_active_area(db, updates["area_id"])

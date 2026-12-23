@@ -48,6 +48,7 @@ from app.modules.listings.service import (
     InvalidListingReviewReasonError,
     InvalidListingRevisionReviewReasonError,
     InvalidPropertyTypeError,
+    InvalidRentalPeriodError,
     InvalidSeatingCapacityError,
     ListingAvailabilityStateConflictError,
     ListingNotFoundError,
@@ -207,6 +208,11 @@ def approve_listing_revision_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+    except InvalidRentalPeriodError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(
@@ -281,6 +287,11 @@ def submit_listing_revision_endpoint(
             detail=str(exc),
         ) from exc
     except InvalidSeatingCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except InvalidRentalPeriodError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
@@ -462,6 +473,11 @@ def create_new_listing(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+    except InvalidRentalPeriodError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(
@@ -637,6 +653,11 @@ def update_existing_listing(
             detail=str(exc),
         ) from exc
     except InvalidSeatingCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except InvalidRentalPeriodError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),

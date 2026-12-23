@@ -8,6 +8,7 @@ from app.modules.catalogue.models import (
     CategoryTranslation,
     PropertyCategory,
     PropertyType,
+    PropertyTypeRentalPeriod,
     PropertyTypeTranslation,
 )
 from app.modules.catalogue.schemas import (
@@ -15,6 +16,7 @@ from app.modules.catalogue.schemas import (
     PropertyCategoryStatusUpdate,
     PropertyCategoryUpdate,
     PropertyTypeCreate,
+    PropertyTypeRentalPeriodsUpdate,
     PropertyTypeStatusUpdate,
     PropertyTypeUpdate,
 )
@@ -37,6 +39,10 @@ class CategoryNotFoundError(Exception):
 
 
 class PropertyTypeNotFoundError(Exception):
+    pass
+
+
+class InvalidRentalPeriodConfigurationError(Exception):
     pass
 
 
@@ -196,6 +202,16 @@ def create_property_type(
     )
 
     db.add(property_type)
+    property_type.rental_periods = [
+        PropertyTypeRentalPeriod(
+            period=period,
+            display_order=order,
+            is_active=True,
+        )
+        for order, period in enumerate(
+            ("hourly", "daily", "weekly", "monthly", "yearly")
+        )
+    ]
 
     try:
         db.commit()
@@ -323,3 +339,95 @@ def get_active_property_types(
     )
 
     return list(db.scalars(statement).all())
+
+
+def get_active_rental_periods(
+    db: Session,
+    property_type_id: UUID,
+) -> list[PropertyTypeRentalPeriod]:
+    property_type = db.scalar(
+        select(PropertyType)
+        .join(PropertyCategory)
+        .where(
+            PropertyType.id == property_type_id,
+            PropertyType.is_active.is_(True),
+            PropertyCategory.is_active.is_(True),
+        )
+    )
+
+    if property_type is None:
+        raise PropertyTypeNotFoundError("Property type not found.")
+
+    return list(
+        db.scalars(
+            select(PropertyTypeRentalPeriod)
+            .where(
+                PropertyTypeRentalPeriod.property_type_id == property_type_id,
+                PropertyTypeRentalPeriod.is_active.is_(True),
+            )
+            .order_by(
+                PropertyTypeRentalPeriod.display_order,
+                PropertyTypeRentalPeriod.period,
+            )
+        ).all()
+    )
+
+
+def update_property_type_rental_periods(
+    db: Session,
+    property_type_id: UUID,
+    config: PropertyTypeRentalPeriodsUpdate,
+) -> list[PropertyTypeRentalPeriod]:
+    property_type = db.scalar(
+        select(PropertyType)
+        .where(PropertyType.id == property_type_id)
+        .with_for_update()
+    )
+
+    if property_type is None:
+        raise PropertyTypeNotFoundError("Property type not found.")
+
+    if not any(item.is_active for item in config.periods):
+        raise InvalidRentalPeriodConfigurationError(
+            "At least one rental period must remain active."
+        )
+
+    try:
+        existing = {
+            item.period: item
+            for item in db.scalars(
+                select(PropertyTypeRentalPeriod).where(
+                    PropertyTypeRentalPeriod.property_type_id == property_type_id
+                )
+            ).all()
+        }
+
+        for item in config.periods:
+            rental_period = existing.get(item.period)
+
+            if rental_period is None:
+                rental_period = PropertyTypeRentalPeriod(
+                    property_type_id=property_type_id,
+                    period=item.period,
+                )
+                db.add(rental_period)
+
+            rental_period.display_order = item.display_order
+            rental_period.is_active = item.is_active
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return list(
+        db.scalars(
+            select(PropertyTypeRentalPeriod)
+            .where(PropertyTypeRentalPeriod.property_type_id == property_type_id)
+            .order_by(
+                PropertyTypeRentalPeriod.display_order,
+                PropertyTypeRentalPeriod.period,
+            )
+        ).all()
+    )

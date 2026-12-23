@@ -6,6 +6,8 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
+    Integer,
     String,
     UniqueConstraint,
     Uuid,
@@ -171,6 +173,12 @@ class PropertyType(Base):
         passive_deletes=True,
     )
 
+    rental_periods: Mapped[list["PropertyTypeRentalPeriod"]] = relationship(
+        back_populates="property_type",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
 
 class PropertyTypeTranslation(Base):
     __tablename__ = "property_type_translations"
@@ -214,4 +222,60 @@ class PropertyTypeTranslation(Base):
 
     property_type: Mapped["PropertyType"] = relationship(
         back_populates="translations",
+    )
+
+
+class PropertyTypeRentalPeriod(Base):
+    __tablename__ = "property_type_rental_periods"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "property_type_id",
+            "period",
+            name="uq_property_type_rental_periods_type_period",
+        ),
+        CheckConstraint(
+            "period IN ('hourly', 'daily', 'weekly', 'monthly', 'yearly')",
+            name="ck_property_type_rental_periods_valid_period",
+        ),
+        CheckConstraint(
+            "display_order >= 0",
+            name="ck_property_type_rental_periods_display_order_nonnegative",
+        ),
+        Index(
+            "ix_property_type_rental_periods_type_order",
+            "property_type_id",
+            "display_order",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    property_type_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("property_types.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    period: Mapped[str] = mapped_column(String(10), nullable=False)
+
+    display_order: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+
+    property_type: Mapped["PropertyType"] = relationship(
+        back_populates="rental_periods",
     )

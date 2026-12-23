@@ -14,6 +14,7 @@ from app.modules.catalogue.models import (
     CategoryTranslation,
     PropertyCategory,
     PropertyType,
+    PropertyTypeRentalPeriod,
     PropertyTypeTranslation,
 )
 from app.modules.listings.models import (
@@ -142,6 +143,20 @@ def create_listing_dependencies(
     )
 
     db_session.add_all([property_type, neighborhood])
+    db_session.flush()
+    db_session.add_all(
+        [
+            PropertyTypeRentalPeriod(
+                property_type_id=property_type.id,
+                period=period,
+                display_order=order,
+                is_active=True,
+            )
+            for order, period in enumerate(
+                ("hourly", "daily", "weekly", "monthly", "yearly")
+            )
+        ]
+    )
     db_session.flush()
 
     area = Area(
@@ -295,6 +310,21 @@ def test_owner_can_update_every_supported_listing_field(client, db_session):
         slug="area-02",
     )
     db_session.add_all([alternate_property_type, alternate_area])
+    db_session.flush()
+
+    db_session.add_all(
+        [
+            PropertyTypeRentalPeriod(
+                property_type_id=alternate_property_type.id,
+                period=period,
+                display_order=order,
+                is_active=True,
+            )
+            for order, period in enumerate(
+                ("hourly", "daily", "weekly", "monthly", "yearly")
+            )
+        ]
+    )
     db_session.flush()
 
     response = client.patch(

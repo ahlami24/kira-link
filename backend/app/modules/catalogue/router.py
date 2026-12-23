@@ -11,6 +11,8 @@ from app.modules.catalogue.schemas import (
     PropertyCategoryStatusUpdate,
     PropertyCategoryUpdate,
     PropertyTypeCreate,
+    PropertyTypeRentalPeriodResponse,
+    PropertyTypeRentalPeriodsUpdate,
     PropertyTypeResponse,
     PropertyTypeStatusUpdate,
     PropertyTypeUpdate,
@@ -20,15 +22,18 @@ from app.modules.catalogue.service import (
     DuplicateCategorySlugError,
     DuplicatePropertyTypeSlugError,
     InvalidCategoryError,
+    InvalidRentalPeriodConfigurationError,
     PropertyTypeNotFoundError,
     create_category,
     create_property_type,
     get_active_categories,
     get_active_property_types,
+    get_active_rental_periods,
     set_category_status,
     set_property_type_status,
     update_category,
     update_property_type,
+    update_property_type_rental_periods,
 )
 
 router = APIRouter(
@@ -192,5 +197,50 @@ def set_property_type_status_endpoint(
     except PropertyTypeNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/property-types/{property_type_id}/rental-periods",
+    response_model=list[PropertyTypeRentalPeriodResponse],
+)
+def list_property_type_rental_periods(
+    property_type_id: UUID,
+    db: Session = Depends(get_db),
+):
+    try:
+        return get_active_rental_periods(db, property_type_id)
+    except PropertyTypeNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.put(
+    "/property-types/{property_type_id}/rental-periods",
+    response_model=list[PropertyTypeRentalPeriodResponse],
+)
+def update_property_type_rental_periods_endpoint(
+    property_type_id: UUID,
+    config: PropertyTypeRentalPeriodsUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(get_current_admin),
+):
+    try:
+        return update_property_type_rental_periods(
+            db,
+            property_type_id,
+            config,
+        )
+    except PropertyTypeNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidRentalPeriodConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
