@@ -4,7 +4,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -29,6 +29,7 @@ from app.modules.listings.schemas import (
     PublicListingResponse,
 )
 from app.modules.locations.models import Area, Neighborhood, Town
+from app.modules.promotions.models import ListingPromotion
 from app.modules.users.models import User
 from app.shared.storage.base import StorageBackend
 
@@ -1368,10 +1369,25 @@ def get_public_listings(
 ) -> list[PublicListingResponse]:
     now = datetime.now(UTC)
 
+    has_active_promotion = exists(
+        select(1).where(
+            ListingPromotion.listing_id == Listing.id,
+            ListingPromotion.status == "active",
+            ListingPromotion.expires_at > now,
+        )
+    )
+
     statement = (
         _public_listing_statement()
         .where(_public_available_listing_condition(now))
-        .order_by(Listing.created_at.desc())
+        .order_by(
+            case(
+                (has_active_promotion, 0),
+                else_=1,
+            ),
+            Listing.created_at.desc(),
+            Listing.id.desc(),
+        )
     )
 
     rows = db.execute(statement).all()

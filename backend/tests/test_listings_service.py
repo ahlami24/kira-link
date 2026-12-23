@@ -66,6 +66,12 @@ from app.modules.locations.models import (
     Town,
     TownTranslation,
 )
+from app.modules.payments.models import PaymentOrder
+from app.modules.promotions.models import (
+    ListingPromotion,
+    PromotionPlan,
+    PromotionType,
+)
 from app.modules.users.models import User
 
 
@@ -1707,6 +1713,49 @@ def create_public_listing(
     return listing
 
 
+def add_listing_promotion(
+    db_session,
+    listing,
+    user,
+    promotion_type,
+    promotion_plan,
+    *,
+    started_at,
+    expires_at,
+    status="active",
+):
+    order = PaymentOrder(
+        listing_id=listing.id,
+        user_id=user.id,
+        purchase_type="listing_promotion",
+        promotion_plan_id=promotion_plan.id,
+        promotion_duration_days=promotion_plan.duration_days,
+        plan_version=promotion_plan.version,
+        amount=promotion_plan.amount,
+        currency="ETB",
+        status="paid",
+        expires_at=expires_at,
+    )
+    db_session.add(order)
+    db_session.flush()
+
+    promotion = ListingPromotion(
+        listing_id=listing.id,
+        payment_order_id=order.id,
+        promotion_type_id=promotion_type.id,
+        promotion_plan_id=promotion_plan.id,
+        plan_version=promotion_plan.version,
+        duration_days=promotion_plan.duration_days,
+        started_at=started_at,
+        expires_at=expires_at,
+        status=status,
+    )
+    db_session.add(promotion)
+    db_session.flush()
+
+    return promotion
+
+
 def test_get_public_listings_returns_available_listings(db_session):
     user, property_type, area = create_public_listing_dependencies(db_session)
 
@@ -1744,6 +1793,213 @@ def test_get_public_listings_returns_available_listings(db_session):
         for photo in sorted(photos, key=lambda photo: photo.position)
     ]
     assert "storage_key" not in result.model_dump_json()
+
+
+def test_get_public_listings_prioritizes_active_promotions(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    now = datetime.now(UTC)
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        created_by=user.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    promotion_plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        created_by=user.id,
+    )
+    db_session.add(promotion_plan)
+    db_session.flush()
+
+    older_promoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=3),
+    )
+    newer_promoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=2),
+    )
+    newer_unpromoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=1),
+    )
+    older_unpromoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=4),
+    )
+
+    for listing in (older_promoted, newer_promoted):
+        add_listing_promotion(
+            db_session,
+            listing,
+            user,
+            promotion_type,
+            promotion_plan,
+            started_at=now - timedelta(days=1),
+            expires_at=now + timedelta(days=6),
+        )
+
+    results = get_public_listings(db_session)
+
+    assert [result.id for result in results] == [
+        newer_promoted.id,
+        older_promoted.id,
+        newer_unpromoted.id,
+        older_unpromoted.id,
+    ]
+
+
+def test_get_public_listings_does_not_prioritize_expired_promotions(
+    db_session,
+):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    now = datetime.now(UTC)
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        created_by=user.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    promotion_plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        created_by=user.id,
+    )
+    db_session.add(promotion_plan)
+    db_session.flush()
+
+    promoted_but_expired = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=3),
+    )
+    newer_unpromoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=1),
+    )
+
+    add_listing_promotion(
+        db_session,
+        promoted_but_expired,
+        user,
+        promotion_type,
+        promotion_plan,
+        started_at=now - timedelta(days=10),
+        expires_at=now - timedelta(days=3),
+        status="active",
+    )
+
+    results = get_public_listings(db_session)
+
+    assert [result.id for result in results] == [
+        newer_unpromoted.id,
+        promoted_but_expired.id,
+    ]
+
+
+def test_get_public_listings_orders_newest_first_within_promotion_groups(
+    db_session,
+):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    now = datetime.now(UTC)
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        created_by=user.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    promotion_plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        created_by=user.id,
+    )
+    db_session.add(promotion_plan)
+    db_session.flush()
+
+    older_promoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=3),
+    )
+    newer_promoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=2),
+    )
+    older_unpromoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=4),
+    )
+    newer_unpromoted = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        created_at=now - timedelta(days=1),
+    )
+
+    for listing in (older_promoted, newer_promoted):
+        add_listing_promotion(
+            db_session,
+            listing,
+            user,
+            promotion_type,
+            promotion_plan,
+            started_at=now - timedelta(days=1),
+            expires_at=now + timedelta(days=6),
+        )
+
+    results = get_public_listings(db_session)
+
+    assert [result.id for result in results] == [
+        newer_promoted.id,
+        older_promoted.id,
+        newer_unpromoted.id,
+        older_unpromoted.id,
+    ]
 
 
 def test_get_pending_review_listings_includes_review_data_and_batches_photos(
