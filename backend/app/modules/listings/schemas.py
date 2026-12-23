@@ -250,6 +250,12 @@ class PublicListingPhoto(BaseModel):
     url: str
 
 
+class PublicListingPromotion(BaseModel):
+    code: str
+    display_name: str
+    expires_at: datetime
+
+
 class PublicListingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -268,7 +274,8 @@ class PublicListingResponse(BaseModel):
     property_type: PublicCatalogueItem
     location: PublicListingLocation
     photos: list[PublicListingPhoto]
-
+    is_promoted: bool = False
+    promotion: PublicListingPromotion | None = None
     created_at: datetime
 
 

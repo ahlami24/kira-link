@@ -1867,6 +1867,18 @@ def test_get_public_listings_prioritizes_active_promotions(db_session):
         older_unpromoted.id,
     ]
 
+    for result in results[:2]:
+        assert result.is_promoted is True
+        assert result.promotion is not None
+        assert result.promotion.code == "featured"
+        assert result.promotion.display_name == "Featured"
+        assert result.promotion.expires_at.replace(tzinfo=UTC) == (
+            now + timedelta(days=6)
+        )
+    for result in results[2:]:
+        assert result.is_promoted is False
+        assert result.promotion is None
+
 
 def test_get_public_listings_does_not_prioritize_expired_promotions(
     db_session,
@@ -1925,6 +1937,12 @@ def test_get_public_listings_does_not_prioritize_expired_promotions(
         newer_unpromoted.id,
         promoted_but_expired.id,
     ]
+
+    expired_result = next(
+        result for result in results if result.id == promoted_but_expired.id
+    )
+    assert expired_result.is_promoted is False
+    assert expired_result.promotion is None
 
 
 def test_get_public_listings_orders_newest_first_within_promotion_groups(
@@ -2281,6 +2299,59 @@ def test_get_public_listing_returns_public_details(db_session):
     ]
 
 
+def test_get_public_listing_returns_active_promotion_metadata(db_session):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    now = datetime.now(UTC)
+
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+    )
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        created_by=user.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    promotion_plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        created_by=user.id,
+    )
+    db_session.add(promotion_plan)
+    db_session.flush()
+
+    expires_at = now + timedelta(days=6)
+
+    add_listing_promotion(
+        db_session,
+        listing,
+        user,
+        promotion_type,
+        promotion_plan,
+        started_at=now - timedelta(days=1),
+        expires_at=expires_at,
+    )
+
+    result = get_public_listing(db_session, listing.id)
+
+    assert result is not None
+    assert result.id == listing.id
+    assert result.is_promoted is True
+    assert result.promotion is not None
+    assert result.promotion.code == "featured"
+    assert result.promotion.display_name == "Featured"
+    assert result.promotion.expires_at.replace(tzinfo=UTC) == expires_at
+
+
 def test_get_public_listing_returns_empty_photos_when_listing_has_none(db_session):
     user, property_type, area = create_public_listing_dependencies(db_session)
     listing = create_public_listing(
@@ -2343,6 +2414,59 @@ def test_get_recently_rented_listings_returns_recent_records(
     assert len(results) == 1
     assert results[0].id == listing.id
     assert [photo.id for photo in results[0].photos] == [photo.id for photo in photos]
+
+
+def test_recently_rented_listings_excludes_expired_promotion_metadata(
+    db_session,
+):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    now = datetime.now(UTC)
+
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        lifecycle_status="published",
+        availability_status="rented",
+        rented_at=now - timedelta(days=2),
+    )
+
+    promotion_type = PromotionType(
+        code="featured",
+        display_name="Featured",
+        created_by=user.id,
+    )
+    db_session.add(promotion_type)
+    db_session.flush()
+
+    promotion_plan = PromotionPlan(
+        promotion_type_id=promotion_type.id,
+        version=1,
+        duration_days=7,
+        amount=Decimal("50.00"),
+        currency="ETB",
+        created_by=user.id,
+    )
+    db_session.add(promotion_plan)
+    db_session.flush()
+
+    add_listing_promotion(
+        db_session,
+        listing,
+        user,
+        promotion_type,
+        promotion_plan,
+        started_at=now - timedelta(days=10),
+        expires_at=now - timedelta(days=3),
+        status="active",
+    )
+
+    results = get_recently_rented_listings(db_session)
+
+    result = next(item for item in results if item.id == listing.id)
+    assert result.is_promoted is False
+    assert result.promotion is None
 
 
 def test_get_recently_rented_listings_excludes_old_records(

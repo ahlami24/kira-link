@@ -26,10 +26,11 @@ from app.modules.listings.schemas import (
     ListingLocale,
     ListingResponse,
     ListingUpdate,
+    PublicListingPromotion,
     PublicListingResponse,
 )
 from app.modules.locations.models import Area, Neighborhood, Town
-from app.modules.promotions.models import ListingPromotion
+from app.modules.promotions.models import ListingPromotion, PromotionType
 from app.modules.users.models import User
 from app.shared.storage.base import StorageBackend
 
@@ -1272,10 +1273,42 @@ def _get_public_listing_photos(
     return photos_by_listing_id
 
 
+def _get_public_listing_promotions(
+    db: Session,
+    listing_ids: list[UUID],
+    now: datetime,
+) -> dict[UUID, PublicListingPromotion]:
+    if not listing_ids:
+        return {}
+
+    rows = db.execute(
+        select(ListingPromotion, PromotionType)
+        .join(
+            PromotionType,
+            ListingPromotion.promotion_type_id == PromotionType.id,
+        )
+        .where(
+            ListingPromotion.listing_id.in_(listing_ids),
+            ListingPromotion.status == "active",
+            ListingPromotion.expires_at > now,
+        )
+    ).all()
+
+    return {
+        promotion.listing_id: PublicListingPromotion(
+            code=promotion_type.code,
+            display_name=promotion_type.display_name,
+            expires_at=promotion.expires_at,
+        )
+        for promotion, promotion_type in rows
+    }
+
+
 def _build_public_listing(
     row,
     locale: str,
     photos: list[ListingPhoto],
+    promotion: PublicListingPromotion | None = None,
 ) -> PublicListingResponse:
     (
         listing,
@@ -1332,6 +1365,8 @@ def _build_public_listing(
             }
             for photo in photos
         ],
+        is_promoted=promotion is not None,
+        promotion=promotion,
         created_at=listing.created_at,
     )
 
@@ -1391,9 +1426,16 @@ def get_public_listings(
     )
 
     rows = db.execute(statement).all()
+    listing_ids = [row[0].id for row in rows]
+
     photos_by_listing_id = _get_public_listing_photos(
         db,
-        [row[0].id for row in rows],
+        listing_ids,
+    )
+    promotions_by_listing_id = _get_public_listing_promotions(
+        db,
+        listing_ids,
+        now,
     )
 
     return [
@@ -1401,6 +1443,7 @@ def get_public_listings(
             row,
             locale or row[5].primary_language,
             photos_by_listing_id[row[0].id],
+            promotions_by_listing_id.get(row[0].id),
         )
         for row in rows
     ]
@@ -1424,11 +1467,17 @@ def get_public_listing(
         return None
 
     photos_by_listing_id = _get_public_listing_photos(db, [row[0].id])
+    promotions_by_listing_id = _get_public_listing_promotions(
+        db,
+        [row[0].id],
+        now,
+    )
 
     return _build_public_listing(
         row,
         locale or row[5].primary_language,
         photos_by_listing_id[row[0].id],
+        promotions_by_listing_id.get(row[0].id),
     )
 
 
@@ -1449,12 +1498,18 @@ def get_recently_rented_listings(
         db,
         [row[0].id for row in rows],
     )
+    promotions_by_listing_id = _get_public_listing_promotions(
+        db,
+        [row[0].id for row in rows],
+        now,
+    )
 
     return [
         _build_public_listing(
             row,
             locale or row[5].primary_language,
             photos_by_listing_id[row[0].id],
+            promotions_by_listing_id.get(row[0].id),
         )
         for row in rows
     ]
