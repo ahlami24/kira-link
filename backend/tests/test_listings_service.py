@@ -10,7 +10,10 @@ from app.core.config import settings
 from app.modules.catalogue.models import (
     CategoryTranslation,
     PropertyCategory,
+    PropertyFieldDefinition,
+    PropertyFieldOption,
     PropertyType,
+    PropertyTypeField,
     PropertyTypeRentalPeriod,
     PropertyTypeTranslation,
 )
@@ -25,6 +28,7 @@ from app.modules.listings.schemas import ListingCreate, ListingUpdate
 from app.modules.listings.service import (
     InsufficientListingPhotosError,
     InvalidAreaError,
+    InvalidDynamicFieldValuesError,
     InvalidListingReviewReasonError,
     InvalidListingRevisionReviewReasonError,
     InvalidPropertyTypeError,
@@ -162,6 +166,46 @@ def create_listing_data(property_type, area, **overrides):
     return ListingCreate(**data)
 
 
+def create_dynamic_field(
+    db_session,
+    property_type,
+    key,
+    field_type,
+    *,
+    required=False,
+    options=(),
+):
+    field = PropertyFieldDefinition(
+        key=key,
+        field_type=field_type,
+        is_active=True,
+    )
+    db_session.add(field)
+    db_session.flush()
+
+    for index, value in enumerate(options):
+        db_session.add(
+            PropertyFieldOption(
+                field_id=field.id,
+                value=value,
+                display_order=index,
+                is_active=True,
+            )
+        )
+
+    db_session.add(
+        PropertyTypeField(
+            property_type_id=property_type.id,
+            field_id=field.id,
+            is_required=required,
+            display_order=0,
+            is_active=True,
+        )
+    )
+    db_session.flush()
+    return field
+
+
 def add_listing_photos(db_session, listing, count, insertion_order=None):
     positions = range(count) if insertion_order is None else insertion_order
     photos = [
@@ -209,6 +253,170 @@ def create_submitted_revision(db_session, listing, owner):
         owner.id,
         revision.id,
     )
+
+
+def test_create_listing_accepts_all_dynamic_field_types(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+
+    create_dynamic_field(db_session, property_type, "description_extra", "text")
+    create_dynamic_field(db_session, property_type, "bedrooms", "number")
+    create_dynamic_field(
+        db_session,
+        property_type,
+        "furnished",
+        "boolean",
+        options=("true", "false"),
+    )
+    create_dynamic_field(
+        db_session,
+        property_type,
+        "floor_material",
+        "select",
+        options=("wood", "tile"),
+    )
+
+    values = {
+        "description_extra": "Recently renovated",
+        "bedrooms": 3,
+        "furnished": True,
+        "floor_material": "wood",
+    }
+
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area, dynamic_fields=values),
+    )
+
+    assert listing.dynamic_fields == values
+
+
+@pytest.mark.parametrize(
+    ("field_type", "value", "options"),
+    [
+        ("text", 123, ()),
+        ("number", True, ()),
+        ("number", float("inf"), ()),
+        ("boolean", "true", ("true", "false")),
+        ("select", "invalid", ("wood", "tile")),
+    ],
+)
+def test_create_listing_rejects_invalid_dynamic_field_values(
+    db_session,
+    field_type,
+    value,
+    options,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    create_dynamic_field(
+        db_session,
+        property_type,
+        "test_field",
+        field_type,
+        options=options,
+    )
+
+    with pytest.raises(InvalidDynamicFieldValuesError):
+        create_listing(
+            db_session,
+            owner.id,
+            create_listing_data(
+                property_type,
+                area,
+                dynamic_fields={"test_field": value},
+            ),
+        )
+
+
+def test_create_listing_rejects_unknown_dynamic_field(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+
+    with pytest.raises(
+        InvalidDynamicFieldValuesError,
+        match="Unknown, inactive, or unassigned fields",
+    ):
+        create_listing(
+            db_session,
+            owner.id,
+            create_listing_data(
+                property_type,
+                area,
+                dynamic_fields={"unknown_field": "value"},
+            ),
+        )
+
+
+def test_update_listing_rejects_invalid_dynamic_field_values(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    create_dynamic_field(db_session, property_type, "bedrooms", "number")
+
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+
+    with pytest.raises(InvalidDynamicFieldValuesError):
+        update_listing(
+            db_session,
+            listing.id,
+            owner.id,
+            ListingUpdate(dynamic_fields={"bedrooms": True}),
+        )
+
+
+def test_submit_listing_rejects_missing_required_dynamic_fields(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    create_dynamic_field(
+        db_session,
+        property_type,
+        "bedrooms",
+        "number",
+        required=True,
+    )
+
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+
+    with pytest.raises(
+        InvalidDynamicFieldValuesError,
+        match="Required fields are missing or empty",
+    ):
+        submit_listing_for_review(db_session, listing.id, owner.id)
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
+def test_submit_listing_accepts_valid_required_dynamic_fields(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    create_dynamic_field(
+        db_session,
+        property_type,
+        "bedrooms",
+        "number",
+        required=True,
+    )
+
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(
+            property_type,
+            area,
+            dynamic_fields={"bedrooms": 3},
+        ),
+    )
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+
+    submitted = submit_listing_for_review(db_session, listing.id, owner.id)
+
+    assert submitted.lifecycle_status == "pending_review"
+    assert submitted.dynamic_fields == {"bedrooms": 3}
 
 
 def test_create_listing_successfully(db_session):
@@ -803,6 +1011,7 @@ def test_create_listing_revision_captures_json_safe_snapshots(
         "seating_capacity": None,
         "description": "Spacious property.",
         "location_detail": "Near town",
+        "dynamic_fields": {},
     }
     assert revision.revision_number == 1
     assert revision.status == "draft"
@@ -861,6 +1070,7 @@ def test_create_listing_revision_preserves_correction_lineage(db_session):
             "seating_capacity": None,
             "description": "Spacious property.",
             "location_detail": None,
+            "dynamic_fields": {},
         },
         proposed_snapshot={
             "property_type_id": str(listing.property_type_id),
@@ -873,6 +1083,7 @@ def test_create_listing_revision_preserves_correction_lineage(db_session):
             "seating_capacity": None,
             "description": "Proposed description.",
             "location_detail": "Near the station",
+            "dynamic_fields": {},
         },
     )
     db_session.add(rejected_revision)
@@ -963,6 +1174,7 @@ def _listing_snapshot_for_test(listing):
         "seating_capacity": listing.seating_capacity,
         "description": listing.description,
         "location_detail": listing.location_detail,
+        "dynamic_fields": listing.dynamic_fields or {},
     }
 
 
@@ -1132,6 +1344,213 @@ def test_update_listing_revision_rejects_empty_and_allows_noop_patch(db_session)
 
     assert unchanged.proposed_snapshot["description"] == "Spacious property."
     assert unchanged.status == "draft"
+
+
+def test_submit_listing_revision_rejects_missing_required_dynamic_fields(
+    db_session,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    create_dynamic_field(
+        db_session,
+        property_type,
+        "bedrooms",
+        "number",
+        required=True,
+    )
+
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(
+            property_type,
+            area,
+            dynamic_fields={"bedrooms": 3},
+        ),
+    )
+    listing.lifecycle_status = "approved_unpaid"
+    db_session.commit()
+
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    update_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+        ListingUpdate(dynamic_fields={}),
+    )
+
+    with pytest.raises(
+        InvalidDynamicFieldValuesError,
+        match="Required fields are missing or empty",
+    ):
+        submit_listing_revision(
+            db_session,
+            listing.id,
+            owner.id,
+            revision.id,
+        )
+
+    db_session.refresh(revision)
+    assert revision.status == "draft"
+
+
+def test_listing_revision_preserves_dynamic_fields_through_approval(
+    db_session,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    create_dynamic_field(
+        db_session,
+        property_type,
+        "floor_material",
+        "select",
+        options=("wood", "tile"),
+    )
+
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(
+            property_type,
+            area,
+            dynamic_fields={"floor_material": "wood"},
+        ),
+    )
+    listing.lifecycle_status = "approved_unpaid"
+    db_session.commit()
+
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    updated_revision = update_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+        ListingUpdate(title="Updated property title"),
+    )
+
+    assert updated_revision.proposed_snapshot["dynamic_fields"] == {
+        "floor_material": "wood"
+    }
+
+    submit_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+    )
+
+    admin = create_review_admin(db_session)
+    approved = approve_listing_revision(
+        db_session,
+        listing.id,
+        revision.id,
+        admin.id,
+    )
+
+    db_session.refresh(listing)
+
+    assert approved.status == "applied"
+    assert listing.dynamic_fields == {"floor_material": "wood"}
+    assert approved.proposed_snapshot["dynamic_fields"] == {"floor_material": "wood"}
+
+
+def test_update_listing_revision_rejects_invalid_dynamic_field_values(
+    db_session,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    create_dynamic_field(db_session, property_type, "bedrooms", "number")
+
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "approved_unpaid"
+    db_session.commit()
+
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+    original_snapshot = revision.proposed_snapshot.copy()
+
+    with pytest.raises(InvalidDynamicFieldValuesError):
+        update_listing_revision(
+            db_session,
+            listing.id,
+            owner.id,
+            revision.id,
+            ListingUpdate(dynamic_fields={"bedrooms": True}),
+        )
+
+    db_session.refresh(revision)
+    assert revision.proposed_snapshot == original_snapshot
+    assert revision.status == "draft"
+
+
+def test_approve_listing_revision_rejects_newly_inactive_dynamic_option(
+    db_session,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    field = create_dynamic_field(
+        db_session,
+        property_type,
+        "floor_material",
+        "select",
+        options=("wood", "tile"),
+    )
+
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(
+            property_type,
+            area,
+            dynamic_fields={"floor_material": "wood"},
+        ),
+    )
+    listing.lifecycle_status = "approved_unpaid"
+    db_session.commit()
+
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    update_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+        ListingUpdate(title="Updated property title"),
+    )
+
+    submit_listing_revision(
+        db_session,
+        listing.id,
+        owner.id,
+        revision.id,
+    )
+
+    option = db_session.scalar(
+        select(PropertyFieldOption).where(
+            PropertyFieldOption.field_id == field.id,
+            PropertyFieldOption.value == "wood",
+        )
+    )
+    option.is_active = False
+    db_session.flush()
+
+    admin = create_review_admin(db_session)
+
+    with pytest.raises(InvalidDynamicFieldValuesError):
+        approve_listing_revision(
+            db_session,
+            listing.id,
+            revision.id,
+            admin.id,
+        )
+
+    db_session.refresh(revision)
+    db_session.refresh(listing)
+
+    assert revision.status == "pending_review"
+    assert listing.dynamic_fields == {"floor_material": "wood"}
 
 
 def test_submit_listing_revision_sets_status_and_prevents_resubmission(db_session):

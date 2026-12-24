@@ -1,7 +1,8 @@
 import logging
+import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, case, exists, func, or_, select
@@ -11,7 +12,9 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.config import settings
 from app.modules.catalogue.models import (
     PropertyCategory,
+    PropertyFieldDefinition,
     PropertyType,
+    PropertyTypeField,
     PropertyTypeRentalPeriod,
 )
 from app.modules.listings.models import (
@@ -54,6 +57,10 @@ class InvalidAreaError(Exception):
 
 
 class InvalidSeatingCapacityError(Exception):
+    pass
+
+
+class InvalidDynamicFieldValuesError(Exception):
     pass
 
 
@@ -132,11 +139,13 @@ LISTING_REVISION_FIELDS = (
     "seating_capacity",
     "description",
     "location_detail",
+    "dynamic_fields",
 )
-LISTING_SNAPSHOT_SCHEMA_VERSION = 2
+
+LISTING_SNAPSHOT_SCHEMA_VERSION = 3
 
 
-def _listing_snapshot(listing: Listing) -> dict[str, str | int | None]:
+def _listing_snapshot(listing: Listing) -> dict[str, Any]:
     snapshot = {}
     for field in LISTING_REVISION_FIELDS:
         value = getattr(listing, field)
@@ -148,7 +157,99 @@ def _listing_snapshot(listing: Listing) -> dict[str, str | int | None]:
     return snapshot
 
 
-def _validate_listing_snapshot(db: Session, snapshot: dict) -> ListingCreate:
+def _validate_dynamic_field_values(
+    db: Session,
+    property_type_id: UUID,
+    values: dict[str, Any],
+    *,
+    require_all: bool = False,
+) -> None:
+    assignments = db.scalars(
+        select(PropertyTypeField)
+        .options(
+            selectinload(PropertyTypeField.field).selectinload(
+                PropertyFieldDefinition.options
+            )
+        )
+        .where(
+            PropertyTypeField.property_type_id == property_type_id,
+            PropertyTypeField.is_active.is_(True),
+        )
+    ).all()
+
+    active_assignments = {
+        assignment.field.key: assignment
+        for assignment in assignments
+        if assignment.field.is_active
+    }
+
+    if not isinstance(values, dict):
+        raise InvalidDynamicFieldValuesError("Dynamic field values must be an object.")
+
+    unknown_keys = set(values) - set(active_assignments)
+    if unknown_keys:
+        unknown_fields = ", ".join(sorted(unknown_keys))
+        raise InvalidDynamicFieldValuesError(
+            f"Unknown, inactive, or unassigned fields: {unknown_fields}."
+        )
+
+    if require_all:
+        missing_keys = {
+            key
+            for key, assignment in active_assignments.items()
+            if assignment.is_required
+            and (
+                key not in values
+                or values[key] is None
+                or (isinstance(values[key], str) and not values[key].strip())
+            )
+        }
+        if missing_keys:
+            raise InvalidDynamicFieldValuesError(
+                f"Required fields are missing or empty: "
+                f"{', '.join(sorted(missing_keys))}."
+            )
+
+    for key, value in values.items():
+        assignment = active_assignments[key]
+        field = assignment.field
+
+        if field.field_type == "text":
+            valid = isinstance(value, str)
+
+        elif field.field_type == "number":
+            valid = not isinstance(value, bool) and (
+                isinstance(value, int)
+                or (isinstance(value, float) and math.isfinite(value))
+            )
+
+        elif field.field_type == "boolean":
+            expected_values = str(value).lower() if isinstance(value, bool) else None
+            valid = expected_values is not None and any(
+                option.value == expected_values and option.is_active
+                for option in field.options
+            )
+
+        elif field.field_type == "select":
+            valid = isinstance(value, str) and any(
+                option.value == value and option.is_active for option in field.options
+            )
+
+        else:
+            valid = False
+
+        if not valid:
+            raise InvalidDynamicFieldValuesError(
+                f"Invalid value for dynamic field '{key}'."
+            )
+
+
+def _validate_listing_snapshot(
+    db: Session,
+    snapshot: dict,
+    *,
+    require_all_dynamic_fields: bool = False,
+) -> ListingCreate:
     normalized_snapshot = snapshot.copy()
     if "rent_amount" not in normalized_snapshot:
         normalized_snapshot["rent_amount"] = normalized_snapshot.get("monthly_rent")
@@ -160,8 +261,15 @@ def _validate_listing_snapshot(db: Session, snapshot: dict) -> ListingCreate:
             or "Untitled listing"
         )
     normalized_snapshot.setdefault("description_locale", "om")
+    normalized_snapshot.setdefault("dynamic_fields", {})
     listing_data = ListingCreate(**normalized_snapshot)
     property_type = _get_active_property_type(db, listing_data.property_type_id)
+    _validate_dynamic_field_values(
+        db,
+        listing_data.property_type_id,
+        listing_data.dynamic_fields,
+        require_all=require_all_dynamic_fields,
+    )
     _validate_rental_period(
         db,
         listing_data.property_type_id,
@@ -402,7 +510,11 @@ def submit_listing_revision(
                 "The listing changed after this revision was created."
             )
 
-        validated = _validate_listing_snapshot(db, revision.proposed_snapshot)
+        validated = _validate_listing_snapshot(
+            db,
+            revision.proposed_snapshot,
+            require_all_dynamic_fields=True,
+        )
         revision.proposed_snapshot = {
             field: (str(value) if isinstance(value, (UUID, Decimal)) else value)
             for field, value in validated.model_dump().items()
@@ -450,7 +562,12 @@ def approve_listing_revision(
             db.refresh(revision)
             return revision
 
-        validated = _validate_listing_snapshot(db, revision.proposed_snapshot)
+        validated = _validate_listing_snapshot(
+            db,
+            revision.proposed_snapshot,
+            require_all_dynamic_fields=True,
+        )
+
         for field in LISTING_REVISION_FIELDS:
             setattr(listing, field, getattr(validated, field))
         listing.content_version += 1
@@ -874,6 +991,11 @@ def create_listing(
     listing_data: ListingCreate,
 ) -> Listing:
     property_type = _get_active_property_type(db, listing_data.property_type_id)
+    _validate_dynamic_field_values(
+        db,
+        listing_data.property_type_id,
+        listing_data.dynamic_fields,
+    )
     _validate_rental_period(
         db,
         listing_data.property_type_id,
@@ -901,6 +1023,7 @@ def create_listing(
         location_detail=listing_data.location_detail,
         lifecycle_status="draft",
         availability_status="available",
+        dynamic_fields=listing_data.dynamic_fields,
     )
 
     db.add(listing)
@@ -992,6 +1115,10 @@ def update_listing(
             )
 
         updates = listing_data.model_dump(exclude_unset=True)
+        effective_dynamic_fields = updates.get(
+            "dynamic_fields",
+            listing.dynamic_fields,
+        )
         effective_property_type_id = updates.get(
             "property_type_id",
             listing.property_type_id,
@@ -1013,6 +1140,12 @@ def update_listing(
                 raise InvalidSeatingCapacityError(
                     "Seating capacity is only allowed for halls."
                 )
+
+        _validate_dynamic_field_values(
+            db,
+            effective_property_type_id,
+            effective_dynamic_fields,
+        )
 
         if "property_type_id" in updates or "rent_period" in updates:
             effective_rent_period = updates.get(
@@ -1136,6 +1269,13 @@ def submit_listing_for_review(
             raise ListingSubmissionStateConflictError(
                 "Only draft or rejected listings can be submitted for review."
             )
+
+        _validate_dynamic_field_values(
+            db,
+            listing.property_type_id,
+            listing.dynamic_fields,
+            require_all=True,
+        )
 
         latest_review = None
         if listing.lifecycle_status == "rejected":

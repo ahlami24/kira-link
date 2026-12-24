@@ -48,6 +48,7 @@ class ListingCreate(BaseModel):
     seating_capacity: int | None = Field(default=None, gt=0)
 
     description: str = Field(min_length=1)
+    dynamic_fields: dict[str, Any] = Field(default_factory=dict)
     location_detail: str | None = Field(default=None, max_length=255)
 
     @field_validator("description")
@@ -91,6 +92,7 @@ class ListingUpdate(BaseModel):
     )
     seating_capacity: int | None = Field(default=None, gt=0)
     description: str | None = Field(default=None, min_length=1)
+    dynamic_fields: dict[str, Any] | None = None
     location_detail: str | None = Field(default=None, max_length=255)
 
     @model_validator(mode="after")
@@ -99,6 +101,13 @@ class ListingUpdate(BaseModel):
             raise ValueError("At least one field must be provided.")
 
         return self
+
+    @field_validator("dynamic_fields")
+    @classmethod
+    def reject_null_dynamic_fields(cls, value):
+        if value is None:
+            raise ValueError("Dynamic fields cannot be null.")
+        return value
 
     @field_validator(
         "property_type_id",
@@ -209,6 +218,7 @@ class ListingResponse(BaseModel):
     updated_at: datetime
     latest_review_decision: Literal["approved", "rejected"] | None = None
     rejection_reason: str | None = None
+    dynamic_fields: dict[str, Any] = Field(default_factory=dict)
 
 
 class ListingPhotoResponse(BaseModel):
@@ -277,6 +287,7 @@ class PublicListingResponse(BaseModel):
     is_promoted: bool = False
     promotion: PublicListingPromotion | None = None
     created_at: datetime
+    dynamic_fields: dict[str, Any] = Field(default_factory=dict)
 
 
 class AdminListingOwnerResponse(BaseModel):

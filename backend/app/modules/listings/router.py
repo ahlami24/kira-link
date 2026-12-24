@@ -44,6 +44,7 @@ from app.modules.listings.schemas import (
 from app.modules.listings.service import (
     InsufficientListingPhotosError,
     InvalidAreaError,
+    InvalidDynamicFieldValuesError,
     InvalidListingPhotoOrderError,
     InvalidListingReviewReasonError,
     InvalidListingRevisionReviewReasonError,
@@ -213,6 +214,11 @@ def approve_listing_revision_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+    except InvalidDynamicFieldValuesError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(
@@ -292,6 +298,11 @@ def submit_listing_revision_endpoint(
             detail=str(exc),
         ) from exc
     except InvalidRentalPeriodError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except InvalidDynamicFieldValuesError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
@@ -478,6 +489,11 @@ def create_new_listing(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+    except InvalidDynamicFieldValuesError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(
@@ -558,6 +574,11 @@ def update_listing_revision_endpoint(
             detail=str(exc),
         ) from exc
     except InvalidSeatingCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except InvalidDynamicFieldValuesError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
@@ -662,6 +683,11 @@ def update_existing_listing(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+    except InvalidDynamicFieldValuesError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(
@@ -690,6 +716,11 @@ def submit_listing(
             detail=str(exc),
         ) from exc
     except InsufficientListingPhotosError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except InvalidDynamicFieldValuesError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),

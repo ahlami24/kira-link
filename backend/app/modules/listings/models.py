@@ -152,6 +152,13 @@ class Listing(Base):
         nullable=True,
     )
 
+    dynamic_fields: Mapped[dict[str, Any]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+
     content_version: Mapped[int] = mapped_column(
         BigInteger,
         nullable=False,
@@ -396,7 +403,18 @@ def _revision_snapshot_check(column: str, *, dialect: str) -> str:
         ),
         dialect=dialect,
     )
-    return f"({legacy}) OR ({current})"
+    if dialect == "sqlite":
+        dynamic_fields_check = (
+            f"(json_type({column}, '$.dynamic_fields') IS NULL "
+            f"OR json_type({column}, '$.dynamic_fields') = 'object')"
+        )
+    else:
+        dynamic_fields_check = (
+            f"(NOT ({column} ? 'dynamic_fields') "
+            f"OR jsonb_typeof({column}->'dynamic_fields') = 'object')"
+        )
+
+    return f"(({legacy}) OR ({current})) AND {dynamic_fields_check}"
 
 
 class ListingRevision(Base):
