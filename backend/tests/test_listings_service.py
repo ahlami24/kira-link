@@ -328,6 +328,116 @@ def test_create_listing_rejects_invalid_dynamic_field_values(
         )
 
 
+@pytest.mark.parametrize(
+    "field",
+    ["title", "description", "location_detail"],
+)
+def test_create_listing_rejects_phone_numbers_in_public_text(db_session, field):
+    owner, property_type, area = create_listing_dependencies(db_session)
+
+    with pytest.raises(
+        InvalidDynamicFieldValuesError,
+        match="Phone-number-like contact details",
+    ):
+        create_listing(
+            db_session,
+            owner.id,
+            create_listing_data(
+                property_type,
+                area,
+                **{field: "Call me at 0911000001"},
+            ),
+        )
+
+
+def test_create_listing_rejects_phone_numbers_in_dynamic_text_fields(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    create_dynamic_field(db_session, property_type, "extra_info", "text")
+
+    with pytest.raises(
+        InvalidDynamicFieldValuesError,
+        match="Phone-number-like contact details",
+    ):
+        create_listing(
+            db_session,
+            owner.id,
+            create_listing_data(
+                property_type,
+                area,
+                dynamic_fields={"extra_info": "Call 0911000001"},
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["title", "description", "location_detail"],
+)
+def test_update_listing_rejects_phone_numbers_in_public_text(db_session, field):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    original_value = getattr(listing, field)
+
+    with pytest.raises(
+        InvalidDynamicFieldValuesError,
+        match="Phone-number-like contact details",
+    ):
+        update_listing(
+            db_session,
+            listing.id,
+            owner.id,
+            ListingUpdate(**{field: "Call me at 0911000001"}),
+        )
+
+    db_session.refresh(listing)
+    assert getattr(listing, field) == original_value
+
+
+def test_submit_listing_rejects_phone_numbers_in_existing_public_text(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.description = "Call me at 0911000001"
+    db_session.commit()
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+
+    with pytest.raises(
+        InvalidDynamicFieldValuesError,
+        match="Phone-number-like contact details",
+    ):
+        submit_listing_for_review(db_session, listing.id, owner.id)
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
+def test_update_listing_revision_rejects_phone_numbers_in_public_text(db_session):
+    owner, _, _, listing = create_eligible_listing(db_session)
+    revision = create_listing_revision(db_session, listing.id, owner.id)
+
+    with pytest.raises(
+        InvalidDynamicFieldValuesError,
+        match="Phone-number-like contact details",
+    ):
+        update_listing_revision(
+            db_session,
+            listing.id,
+            owner.id,
+            revision.id,
+            ListingUpdate(description="Call me at 0911000001"),
+        )
+
+    db_session.refresh(revision)
+    assert revision.proposed_snapshot["description"] == "Spacious property."
+
+
 def test_create_listing_rejects_unknown_dynamic_field(db_session):
     owner, property_type, area = create_listing_dependencies(db_session)
 

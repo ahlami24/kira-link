@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
+import phonenumbers
 from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -171,6 +172,31 @@ def _listing_snapshot(listing: Listing) -> dict[str, Any]:
     return snapshot
 
 
+def _validate_contact_text(value: str | None) -> None:
+    if not value:
+        return
+
+    matches = phonenumbers.PhoneNumberMatcher(
+        value,
+        "ET",
+        leniency=phonenumbers.Leniency.VALID,
+    )
+    if next(iter(matches), None) is not None:
+        raise InvalidDynamicFieldValuesError(
+            "Phone-number-like contact details are not allowed in public listing text."
+        )
+
+
+def _validate_listing_text_fields(
+    *,
+    title: str,
+    description: str,
+    location_detail: str | None,
+) -> None:
+    for value in (title, description, location_detail):
+        _validate_contact_text(value)
+
+
 def _validate_dynamic_field_values(
     db: Session,
     property_type_id: UUID,
@@ -230,6 +256,8 @@ def _validate_dynamic_field_values(
 
         if field.field_type == "text":
             valid = isinstance(value, str)
+            if valid:
+                _validate_contact_text(value)
 
         elif field.field_type == "number":
             valid = not isinstance(value, bool) and (
@@ -283,6 +311,11 @@ def _validate_listing_snapshot(
         listing_data.property_type_id,
         listing_data.dynamic_fields,
         require_all=require_all_dynamic_fields,
+    )
+    _validate_listing_text_fields(
+        title=listing_data.title,
+        description=listing_data.description,
+        location_detail=listing_data.location_detail,
     )
     _validate_rental_period(
         db,
@@ -1084,6 +1117,11 @@ def create_listing(
         listing_data.property_type_id,
         listing_data.dynamic_fields,
     )
+    _validate_listing_text_fields(
+        title=listing_data.title,
+        description=listing_data.description,
+        location_detail=listing_data.location_detail,
+    )
     _validate_rental_period(
         db,
         listing_data.property_type_id,
@@ -1234,6 +1272,11 @@ def update_listing(
             effective_property_type_id,
             effective_dynamic_fields,
         )
+        _validate_listing_text_fields(
+            title=updates.get("title", listing.title),
+            description=updates.get("description", listing.description),
+            location_detail=updates.get("location_detail", listing.location_detail),
+        )
 
         if "property_type_id" in updates or "rent_period" in updates:
             effective_rent_period = updates.get(
@@ -1363,6 +1406,11 @@ def submit_listing_for_review(
             listing.property_type_id,
             listing.dynamic_fields,
             require_all=True,
+        )
+        _validate_listing_text_fields(
+            title=listing.title,
+            description=listing.description,
+            location_detail=listing.location_detail,
         )
 
         latest_review = None
