@@ -9,6 +9,7 @@ import app.modules.locations.models  # noqa: F401
 import app.modules.payments.models  # noqa: F401
 import app.modules.promotions.models  # noqa: F401
 from app.core.database import Base
+from app.modules.listings.models import ListingPhotoConfig
 from app.modules.users import models  # noqa: F401
 
 
@@ -36,6 +37,8 @@ def db_session():
     )
 
     with TestingSessionLocal() as session:
+        session.add(ListingPhotoConfig(id=1, max_photos=5))
+        session.commit()
         yield session
 
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:

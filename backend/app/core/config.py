@@ -38,10 +38,6 @@ class Settings(BaseSettings):
         default=2,
         gt=0,
     )
-    MAX_PHOTOS_PER_LISTING: int = Field(
-        default=5,
-        gt=0,
-    )
 
     @field_validator("JWT_SECRET_KEY")
     @classmethod
@@ -59,15 +55,6 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AZURE_STORAGE_CONNECTION_STRING is required when "
                 "STORAGE_PROVIDER is 'azure'."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_photo_count_limits(self) -> Self:
-        if self.MIN_PHOTOS_PER_LISTING > self.MAX_PHOTOS_PER_LISTING:
-            raise ValueError(
-                "MIN_PHOTOS_PER_LISTING must be less than or equal to "
-                "MAX_PHOTOS_PER_LISTING."
             )
         return self
 

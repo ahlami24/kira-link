@@ -32,6 +32,8 @@ from app.modules.listings.schemas import (
     ListingAvailabilityUpdate,
     ListingCreate,
     ListingLocale,
+    ListingPhotoConfigResponse,
+    ListingPhotoConfigUpdate,
     ListingPhotoReorderRequest,
     ListingPhotoResponse,
     ListingRejectionRequest,
@@ -53,6 +55,9 @@ from app.modules.listings.service import (
     InvalidSeatingCapacityError,
     ListingAvailabilityStateConflictError,
     ListingNotFoundError,
+    ListingPhotoConfigMinimumError,
+    ListingPhotoConfigNoChangesError,
+    ListingPhotoConfigNotFoundError,
     ListingPhotoLimitExceededError,
     ListingPhotoNotFoundError,
     ListingPhotoStateConflictError,
@@ -70,6 +75,7 @@ from app.modules.listings.service import (
     delete_listing_photo,
     get_listing_id_for_revision,
     get_listing_photo,
+    get_listing_photo_config,
     get_listing_revisions,
     get_owner_listings,
     get_pending_listing_revisions,
@@ -85,6 +91,7 @@ from app.modules.listings.service import (
     submit_listing_revision,
     update_listing,
     update_listing_availability,
+    update_listing_photo_config,
     update_listing_revision,
     upload_listing_photo,
 )
@@ -727,6 +734,56 @@ def submit_listing(
         ) from exc
 
 
+@router.get(
+    "/admin/photo-config",
+    response_model=ListingPhotoConfigResponse,
+)
+def get_admin_listing_photo_config(
+    db: Session = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+):
+    try:
+        return get_listing_photo_config(db)
+    except ListingPhotoConfigNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing photo configuration not found.",
+        ) from None
+
+
+@router.patch(
+    "/admin/photo-config",
+    response_model=ListingPhotoConfigResponse,
+)
+def update_admin_listing_photo_config(
+    payload: ListingPhotoConfigUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+):
+    try:
+        return update_listing_photo_config(
+            db,
+            max_photos=payload.max_photos,
+            reason=payload.reason,
+            admin_id=admin.id,
+        )
+    except ListingPhotoConfigNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing photo configuration not found.",
+        ) from None
+    except ListingPhotoConfigNoChangesError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The supplied maximum matches the current configuration.",
+        ) from None
+    except ListingPhotoConfigMinimumError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
 @router.post(
     "/{listing_id}/photos",
     response_model=ListingPhotoResponse,
@@ -774,6 +831,11 @@ def upload_photo(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found.",
+        ) from exc
+    except ListingPhotoConfigNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Listing photo configuration is unavailable.",
         ) from exc
     except (ListingPhotoStateConflictError, ListingPhotoLimitExceededError) as exc:
         raise HTTPException(

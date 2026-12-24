@@ -11,7 +11,11 @@ from sqlalchemy import func, select
 
 from app.core.config import settings
 from app.modules.catalogue.models import PropertyCategory, PropertyType
-from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.models import (
+    Listing,
+    ListingPhoto,
+    ListingPhotoConfig,
+)
 from app.modules.listings.photo_validation import (
     InvalidPhotoError,
     UnsupportedPhotoFormatError,
@@ -530,11 +534,14 @@ def test_replace_photo_preserves_metadata_and_swaps_storage_object(db_session):
 def test_replace_photo_works_at_maximum_photo_count(db_session):
     owner, listing = create_listing(db_session)
     storage = FakeStorage()
+    config = db_session.get(ListingPhotoConfig, 1)
+    config.max_photos = 5
+    db_session.commit()
     photos = add_listing_photos(
         db_session,
         listing,
         storage,
-        count=settings.MAX_PHOTOS_PER_LISTING,
+        count=config.max_photos,
     )
 
     replaced_photo = replace_listing_photo(
@@ -548,7 +555,7 @@ def test_replace_photo_works_at_maximum_photo_count(db_session):
 
     assert replaced_photo.id == photos[0].id
     assert db_session.scalar(select(func.count()).select_from(ListingPhoto)) == (
-        settings.MAX_PHOTOS_PER_LISTING
+        config.max_photos
     )
 
 

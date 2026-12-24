@@ -20,6 +20,8 @@ from app.modules.catalogue.models import (
 from app.modules.listings.models import (
     Listing,
     ListingPhoto,
+    ListingPhotoConfig,
+    ListingPhotoConfigAudit,
     ListingReview,
     ListingRevision,
     ListingRevisionReview,
@@ -77,6 +79,18 @@ class ListingPhotoStateConflictError(Exception):
 
 
 class ListingPhotoLimitExceededError(Exception):
+    pass
+
+
+class ListingPhotoConfigNotFoundError(Exception):
+    pass
+
+
+class ListingPhotoConfigNoChangesError(Exception):
+    pass
+
+
+class ListingPhotoConfigMinimumError(Exception):
     pass
 
 
@@ -633,6 +647,76 @@ def reject_listing_revision(
         raise
 
 
+def get_listing_photo_config(db: Session) -> ListingPhotoConfig:
+    config = db.get(ListingPhotoConfig, 1)
+
+    if config is None:
+        raise ListingPhotoConfigNotFoundError
+
+    return config
+
+
+def update_listing_photo_config(
+    db: Session,
+    *,
+    max_photos: int,
+    reason: str,
+    admin_id: UUID,
+) -> ListingPhotoConfig:
+    try:
+        config = db.scalar(
+            select(ListingPhotoConfig)
+            .where(ListingPhotoConfig.id == 1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if config is None:
+            raise ListingPhotoConfigNotFoundError
+
+        if max_photos < settings.MIN_PHOTOS_PER_LISTING:
+            raise ListingPhotoConfigMinimumError(
+                "Maximum photos cannot be lower than the minimum "
+                f"submission requirement of {settings.MIN_PHOTOS_PER_LISTING}."
+            )
+
+        if max_photos == config.max_photos:
+            raise ListingPhotoConfigNoChangesError
+
+        normalized_reason = reason.strip()
+        if not normalized_reason:
+            raise ValueError("A reason is required for configuration changes.")
+
+        audit = ListingPhotoConfigAudit(
+            max_photos_before=config.max_photos,
+            max_photos_after=max_photos,
+            reason=normalized_reason,
+            changed_by=admin_id,
+        )
+
+        config.max_photos = max_photos
+        config.updated_by = admin_id
+
+        db.add(audit)
+        db.commit()
+        db.refresh(config)
+
+        return config
+
+    except (
+        ListingPhotoConfigNotFoundError,
+        ListingPhotoConfigNoChangesError,
+        ListingPhotoConfigMinimumError,
+        ValueError,
+    ):
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise
+
+
 def upload_listing_photo(
     db: Session,
     listing_id: UUID,
@@ -668,7 +752,11 @@ def upload_listing_photo(
         )
         photo_count = photo_count or 0
 
-        if photo_count >= settings.MAX_PHOTOS_PER_LISTING:
+        photo_config = db.get(ListingPhotoConfig, 1)
+        if photo_config is None:
+            raise ListingPhotoConfigNotFoundError
+
+        if photo_count >= photo_config.max_photos:
             raise ListingPhotoLimitExceededError(
                 "Maximum number of photos for this listing has been reached."
             )

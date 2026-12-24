@@ -13,7 +13,11 @@ from app.core.database import get_db
 from app.core.dependencies import get_storage_backend
 from app.main import app
 from app.modules.catalogue.models import PropertyCategory, PropertyType
-from app.modules.listings.models import Listing, ListingPhoto
+from app.modules.listings.models import (
+    Listing,
+    ListingPhoto,
+    ListingPhotoConfig,
+)
 from app.modules.listings.photo_validation import (
     PhotoTooLargeError,
     read_validated_photo,
@@ -487,10 +491,11 @@ def test_upload_rejects_oversized_image(
 def test_upload_enforces_photo_limit_and_sequential_positions(
     client,
     db_session,
-    monkeypatch,
     photo_storage,
 ):
-    monkeypatch.setattr(settings, "MAX_PHOTOS_PER_LISTING", 2)
+    config = db_session.get(ListingPhotoConfig, 1)
+    config.max_photos = 2
+    db_session.commit()
     owner, headers = register_and_login(client, db_session)
     listing = create_listing(db_session, owner)
     image = make_image("PNG")
@@ -1144,10 +1149,11 @@ def test_replace_photo_rejects_malformed_or_truncated_content(
 def test_replace_photo_works_at_maximum_photo_count(
     client,
     db_session,
-    monkeypatch,
     photo_storage,
 ):
-    monkeypatch.setattr(settings, "MAX_PHOTOS_PER_LISTING", 2)
+    config = db_session.get(ListingPhotoConfig, 1)
+    config.max_photos = 2
+    db_session.commit()
     owner, headers = register_and_login(client, db_session)
     listing = create_listing(db_session, owner)
     photos = [

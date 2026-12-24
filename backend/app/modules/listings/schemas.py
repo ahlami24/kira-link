@@ -3,7 +3,14 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 ListingLocale = Literal["om", "en", "am"]
 RentPeriod = Literal["hourly", "daily", "weekly", "monthly", "yearly"]
@@ -318,3 +325,29 @@ class AdminListingResponse(ListingResponse):
     property_type: PublicCatalogueItem
     location: PublicListingLocation
     photos: list[PublicListingPhoto]
+
+
+class ListingPhotoConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_photos: StrictInt = Field(gt=0)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("A reason is required.")
+
+        return value
+
+
+class ListingPhotoConfigResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    max_photos: int
+    updated_by: UUID | None
+    updated_at: datetime

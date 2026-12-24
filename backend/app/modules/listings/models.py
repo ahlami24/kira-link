@@ -620,3 +620,71 @@ class ListingRevisionReview(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class ListingPhotoConfig(Base):
+    __tablename__ = "listing_photo_configs"
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_listing_photo_configs_singleton"),
+        CheckConstraint(
+            "max_photos > 0",
+            name="ck_listing_photo_configs_max_photos_positive",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+    max_photos: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=5,
+        server_default=text("5"),
+    )
+
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class ListingPhotoConfigAudit(Base):
+    __tablename__ = "listing_photo_config_audits"
+
+    __table_args__ = (
+        CheckConstraint(
+            "max_photos_before > 0 AND max_photos_after > 0",
+            name="ck_listing_photo_config_audits_max_photos_positive",
+        ),
+        Index("ix_listing_photo_config_audits_changed_at", "changed_at"),
+        Index("ix_listing_photo_config_audits_changed_by", "changed_by"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    max_photos_before: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_photos_after: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    reason: Mapped[str] = mapped_column(String(1000), nullable=False)
+
+    changed_by: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
