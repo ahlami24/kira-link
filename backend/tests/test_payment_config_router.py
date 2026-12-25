@@ -1,12 +1,15 @@
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token
 from app.main import app
 from app.modules.payments.models import PaymentConfig, PaymentConfigAudit
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 
 
 @pytest.fixture
@@ -34,10 +37,18 @@ def create_user(db_session, *, is_admin=False):
     return user
 
 
-def auth_headers(user):
-    return {
-        "Authorization": f"Bearer {create_access_token(str(user.id))}",
-    }
+def auth_headers(db_session, user):
+    auth_session = AuthSession(
+        user_id=user.id,
+        expires_at=datetime.now(UTC)
+        + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+    )
+    db_session.add(auth_session)
+    db_session.flush()
+
+    token = create_access_token(str(user.id), str(auth_session.id))
+
+    return {"Authorization": f"Bearer {token}"}
 
 
 def create_payment_config(db_session):
@@ -57,7 +68,7 @@ def test_admin_can_get_payment_config(client, db_session):
 
     response = client.get(
         "/admin/payment-config",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
     )
 
     assert response.status_code == 200
@@ -77,7 +88,7 @@ def test_admin_can_update_payment_config(client, db_session):
 
     response = client.patch(
         "/admin/payment-config",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={
             "payment_window_hours": 48,
             "max_payment_attempts": 5,
@@ -115,7 +126,7 @@ def test_admin_can_update_only_one_setting(client, db_session):
 
     response = client.patch(
         "/admin/payment-config",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={
             "payment_window_hours": 72,
             "reason": "Extend payment window",
@@ -136,7 +147,7 @@ def test_non_admin_cannot_get_payment_config(client, db_session):
 
     response = client.get(
         "/admin/payment-config",
-        headers=auth_headers(user),
+        headers=auth_headers(db_session, user),
     )
 
     assert response.status_code == 403
@@ -148,7 +159,7 @@ def test_non_admin_cannot_update_payment_config(client, db_session):
 
     response = client.patch(
         "/admin/payment-config",
-        headers=auth_headers(user),
+        headers=auth_headers(db_session, user),
         json={
             "payment_window_hours": 48,
             "reason": "Unauthorized change",
@@ -230,7 +241,7 @@ def test_invalid_payment_config_update_is_rejected(
 
     response = client.patch(
         "/admin/payment-config",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json=payload,
     )
 
@@ -252,7 +263,7 @@ def test_admin_cannot_submit_unchanged_configuration(
 
     response = client.patch(
         "/admin/payment-config",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={
             "payment_window_hours": 24,
             "max_payment_attempts": 3,
@@ -277,7 +288,7 @@ def test_admin_gets_404_when_payment_config_is_missing(
 
     response = client.get(
         "/admin/payment-config",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
     )
 
     assert response.status_code == 404

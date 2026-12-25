@@ -51,7 +51,7 @@ def create_admin(db_session):
 def create_pending_attempt(client, db_session):
     owner, order, method = create_payment_dependencies(db_session)
 
-    response = submit_attempt(client, order, method, owner)
+    response = submit_attempt(client, db_session, order, method, owner)
     assert response.status_code == 201
 
     attempt_id = UUID(response.json()["id"])
@@ -82,7 +82,7 @@ def create_pending_promotion_attempt(client, db_session):
 
     response = client.post(
         f"/payment-orders/{order.id}/attempts",
-        headers=auth_headers(owner),
+        headers=auth_headers(db_session, owner),
         json={
             "payment_method_id": str(method.id),
             "transaction_reference": "PROMO-TXN-12345",
@@ -106,7 +106,7 @@ def test_admin_can_confirm_promotion_payment_attempt(client, db_session):
 
     response = client.post(
         f"/admin/payment-attempts/{attempt_id}/confirm",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={"verified_amount": str(plan.amount)},
     )
 
@@ -145,7 +145,7 @@ def test_admin_can_reject_promotion_payment_attempt(client, db_session):
 
     response = client.post(
         f"/admin/payment-attempts/{attempt_id}/reject",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={"reason": "Promotion payment could not be verified."},
     )
 
@@ -176,7 +176,7 @@ def test_admin_can_confirm_payment_attempt(client, db_session):
 
     response = client.post(
         f"/admin/payment-attempts/{attempt_id}/confirm",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={"verified_amount": "100.00"},
     )
 
@@ -200,7 +200,7 @@ def test_admin_can_confirm_with_amount_mismatch_override(client, db_session):
 
     response = client.post(
         f"/admin/payment-attempts/{attempt_id}/confirm",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={
             "verified_amount": "90.00",
             "amount_mismatch_override": True,
@@ -220,7 +220,7 @@ def test_admin_can_reject_payment_attempt(client, db_session):
 
     response = client.post(
         f"/admin/payment-attempts/{attempt_id}/reject",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={"reason": "Transaction reference could not be verified."},
     )
 
@@ -254,7 +254,7 @@ def test_invalid_payment_decision_payload_is_rejected(
 
     response = client.post(
         f"/admin/payment-attempts/{attempt_id}/{endpoint}",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json=payload,
     )
 
@@ -269,7 +269,7 @@ def test_non_admin_cannot_verify_payment_attempt(client, db_session):
 
     response = client.post(
         f"/admin/payment-attempts/{attempt_id}/confirm",
-        headers=auth_headers(owner),
+        headers=auth_headers(db_session, owner),
         json={"verified_amount": "100.00"},
     )
 
@@ -301,7 +301,7 @@ def test_admin_gets_404_for_missing_payment_attempt(
 
     response = client.post(
         f"/admin/payment-attempts/{uuid4()}/{endpoint}",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json=payload,
     )
 
@@ -313,14 +313,14 @@ def test_admin_cannot_decide_payment_attempt_twice(client, db_session):
 
     first_response = client.post(
         f"/admin/payment-attempts/{attempt_id}/confirm",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={"verified_amount": "100.00"},
     )
     assert first_response.status_code == 200
 
     second_response = client.post(
         f"/admin/payment-attempts/{attempt_id}/reject",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={"reason": "Trying to reverse the decision."},
     )
 

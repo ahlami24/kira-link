@@ -1,13 +1,15 @@
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token
 from app.main import app
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 
 
 @pytest.fixture
@@ -33,8 +35,18 @@ def create_headers(db_session, *, is_admin=True):
     db_session.add(user)
     db_session.commit()
 
+    auth_session = AuthSession(
+        user_id=user.id,
+        expires_at=datetime.now(UTC)
+        + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+    )
+    db_session.add(auth_session)
+    db_session.commit()
+
     return {
-        "Authorization": f"Bearer {create_access_token(str(user.id))}",
+        "Authorization": (
+            f"Bearer {create_access_token(str(user.id), str(auth_session.id))}"
+        ),
     }
 
 

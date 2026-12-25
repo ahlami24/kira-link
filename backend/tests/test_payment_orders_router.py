@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -5,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token
 from app.main import app
@@ -17,7 +19,7 @@ from app.modules.payments.models import (
     PaymentOrder,
 )
 from app.modules.promotions.models import PromotionPlan, PromotionType
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 
 
 @pytest.fixture
@@ -44,9 +46,19 @@ def create_user(db_session, phone_number):
     return user
 
 
-def auth_headers(user):
+def auth_headers(db_session, user):
+    auth_session = AuthSession(
+        user_id=user.id,
+        expires_at=datetime.now(UTC)
+        + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+    )
+    db_session.add(auth_session)
+    db_session.flush()
+
     return {
-        "Authorization": f"Bearer {create_access_token(str(user.id))}",
+        "Authorization": (
+            f"Bearer {create_access_token(str(user.id), str(auth_session.id))}"
+        ),
     }
 
 
@@ -119,7 +131,7 @@ def test_owner_can_create_payment_order(client, db_session):
 
     response = client.post(
         "/payment-orders",
-        headers=auth_headers(user),
+        headers=auth_headers(db_session, user),
         json={"listing_id": str(listing.id)},
     )
 
@@ -171,7 +183,7 @@ def test_another_user_cannot_create_payment_order(
 
     response = client.post(
         "/payment-orders",
-        headers=auth_headers(another_user),
+        headers=auth_headers(db_session, another_user),
         json={"listing_id": str(listing.id)},
     )
 
@@ -189,7 +201,7 @@ def test_cannot_create_payment_order_for_ineligible_listing(
 
     response = client.post(
         "/payment-orders",
-        headers=auth_headers(user),
+        headers=auth_headers(db_session, user),
         json={"listing_id": str(listing.id)},
     )
 
@@ -217,7 +229,7 @@ def test_payment_order_rejects_client_controlled_fields(
 
     response = client.post(
         "/payment-orders",
-        headers=auth_headers(user),
+        headers=auth_headers(db_session, user),
         json=payload,
     )
 
@@ -258,7 +270,7 @@ def test_owner_can_create_promotion_payment_order(client, db_session):
 
     response = client.post(
         f"/listings/{listing.id}/promotion/payment-orders",
-        headers=auth_headers(user),
+        headers=auth_headers(db_session, user),
         json={"promotion_plan_id": str(plan.id)},
     )
 
@@ -302,7 +314,7 @@ def test_another_user_cannot_create_promotion_payment_order(
 
     response = client.post(
         f"/listings/{listing.id}/promotion/payment-orders",
-        headers=auth_headers(another_user),
+        headers=auth_headers(db_session, another_user),
         json={"promotion_plan_id": str(plan.id)},
     )
 
@@ -329,7 +341,7 @@ def test_promotion_order_rejects_client_controlled_fields(
 
     response = client.post(
         f"/listings/{listing.id}/promotion/payment-orders",
-        headers=auth_headers(user),
+        headers=auth_headers(db_session, user),
         json=payload,
     )
 

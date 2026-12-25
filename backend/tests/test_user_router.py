@@ -144,7 +144,8 @@ def test_login_user(client):
 
     data = response.json()
 
-    assert "access_token" in data
+    assert data["access_token"]
+    assert data["refresh_token"]
     assert data["token_type"] == "bearer"
 
 
@@ -2051,3 +2052,217 @@ def test_property_field_routes_handle_not_found_and_invalid_configuration(
         },
     )
     assert invalid_field.status_code == 422
+
+
+def test_refresh_tokens_successfully(client):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Refresh User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert login.status_code == 200
+    old_refresh_token = login.json()["refresh_token"]
+
+    response = client.post(
+        "/auth/refresh",
+        json={"refresh_token": old_refresh_token},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["access_token"]
+    assert data["refresh_token"]
+    assert data["refresh_token"] != old_refresh_token
+    assert data["token_type"] == "bearer"
+
+
+def test_refresh_rejects_unknown_token(client):
+    response = client.post(
+        "/auth/refresh",
+        json={"refresh_token": "unknown-refresh-token"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or expired refresh token."
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_refresh_token_reuse_revokes_session(client):
+    client.post(
+        "/auth/register",
+        json={
+            "full_name": "Refresh User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    original_access_token = login.json()["access_token"]
+    old_refresh_token = login.json()["refresh_token"]
+
+    first_refresh = client.post(
+        "/auth/refresh",
+        json={"refresh_token": old_refresh_token},
+    )
+    assert first_refresh.status_code == 200
+    replacement_access_token = first_refresh.json()["access_token"]
+    replacement_token = first_refresh.json()["refresh_token"]
+
+    replay = client.post(
+        "/auth/refresh",
+        json={"refresh_token": old_refresh_token},
+    )
+    assert replay.status_code == 401
+    assert replay.json()["detail"] == "Refresh token reuse detected."
+
+    replacement_replay = client.post(
+        "/auth/refresh",
+        json={"refresh_token": replacement_token},
+    )
+    assert replacement_replay.status_code == 401
+    assert replacement_replay.json()["detail"] == "Invalid or expired refresh token."
+
+    original_access_response = client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {original_access_token}"},
+    )
+    replacement_access_response = client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {replacement_access_token}"},
+    )
+
+    assert original_access_response.status_code == 401
+    assert replacement_access_response.status_code == 401
+
+
+def test_logout_revokes_current_session_and_refresh_token(client):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Logout User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert login.status_code == 200
+
+    tokens = login.json()
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    logout = client.post("/auth/logout", headers=headers)
+
+    assert logout.status_code == 204
+    assert logout.content == b""
+
+    current_user = client.get("/auth/me", headers=headers)
+    assert current_user.status_code == 401
+
+    refresh = client.post(
+        "/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    assert refresh.status_code == 401
+
+
+def test_logout_only_revokes_current_session(client):
+    registration = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Multi Session User",
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    assert registration.status_code == 201
+
+    first_login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+    second_login = client.post(
+        "/auth/login",
+        json={
+            "phone_number": "0912345678",
+            "password": "SecurePass123!",
+        },
+    )
+
+    assert first_login.status_code == 200
+    assert second_login.status_code == 200
+
+    first_tokens = first_login.json()
+    second_tokens = second_login.json()
+
+    logout = client.post(
+        "/auth/logout",
+        headers={
+            "Authorization": f"Bearer {first_tokens['access_token']}",
+        },
+    )
+    assert logout.status_code == 204
+
+    first_session_response = client.get(
+        "/auth/me",
+        headers={
+            "Authorization": f"Bearer {first_tokens['access_token']}",
+        },
+    )
+    second_session_response = client.get(
+        "/auth/me",
+        headers={
+            "Authorization": f"Bearer {second_tokens['access_token']}",
+        },
+    )
+
+    assert first_session_response.status_code == 401
+    assert second_session_response.status_code == 200
+
+    first_refresh = client.post(
+        "/auth/refresh",
+        json={"refresh_token": first_tokens["refresh_token"]},
+    )
+    second_refresh = client.post(
+        "/auth/refresh",
+        json={"refresh_token": second_tokens["refresh_token"]},
+    )
+
+    assert first_refresh.status_code == 401
+    assert second_refresh.status_code == 200
+
+
+def test_logout_requires_authentication(client):
+    response = client.post("/auth/logout")
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"

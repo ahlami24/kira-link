@@ -1,10 +1,13 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
-from app.modules.users.models import User
+from app.core.dependencies import get_current_auth_session, get_current_user
+from app.modules.users.models import AuthSession, RefreshToken, User
 from app.modules.users.schemas import (
+    RefreshTokenRequest,
     TokenResponse,
     UserLogin,
     UserRegister,
@@ -13,7 +16,9 @@ from app.modules.users.schemas import (
 from app.modules.users.service import (
     DuplicateUserError,
     InvalidCredentialsError,
+    InvalidRefreshTokenError,
     login_user,
+    refresh_access_tokens,
     register_user,
 )
 
@@ -50,7 +55,7 @@ def login(
     db: Session = Depends(get_db),
 ):
     try:
-        access_token = login_user(db, user_data)
+        tokens = login_user(db, user_data)
     except InvalidCredentialsError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -59,9 +64,51 @@ def login(
         ) from exc
 
     return {
-        "access_token": access_token,
+        **tokens,
         "token_type": "bearer",
     }
+
+
+@router.post(
+    "/refresh",
+    response_model=TokenResponse,
+)
+def refresh(
+    token_data: RefreshTokenRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        tokens = refresh_access_tokens(db, token_data.refresh_token)
+    except InvalidRefreshTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    return {
+        **tokens,
+        "token_type": "bearer",
+    }
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+def logout(
+    auth_session: AuthSession = Depends(get_current_auth_session),
+    db: Session = Depends(get_db),
+):
+    now = datetime.now(UTC)
+
+    auth_session.revoked_at = now
+    auth_session.revoke_reason = "logout"
+
+    db.execute(
+        RefreshToken.__table__.update()
+        .where(RefreshToken.session_id == auth_session.id)
+        .values(revoked_at=now)
+    )
+
+    db.commit()
 
 
 @router.get("/me", response_model=UserResponse)
