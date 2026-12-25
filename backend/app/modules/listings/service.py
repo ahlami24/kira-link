@@ -40,6 +40,7 @@ from app.modules.listings.schemas import (
     PublicListingResponse,
 )
 from app.modules.locations.models import Area, Neighborhood, Town
+from app.modules.payments.models import ListingFeePlan
 from app.modules.promotions.models import ListingPromotion, PromotionType
 from app.modules.users.models import User
 from app.shared.storage.base import StorageBackend
@@ -1507,6 +1508,43 @@ def _record_listing_review(
         else:
             reason = None
             next_status = "approved_unpaid"
+
+            town_id = db.scalar(
+                select(Town.id)
+                .select_from(Area)
+                .join(Neighborhood, Area.neighborhood_id == Neighborhood.id)
+                .join(Town, Neighborhood.town_id == Town.id)
+                .where(Area.id == listing.area_id)
+            )
+
+            fee_plan = None
+
+            if town_id is not None:
+                fee_plan = db.scalar(
+                    select(ListingFeePlan)
+                    .where(
+                        ListingFeePlan.property_type_id == listing.property_type_id,
+                        ListingFeePlan.town_id == town_id,
+                        ListingFeePlan.is_active.is_(True),
+                    )
+                    .with_for_update()
+                )
+
+            if fee_plan is None:
+                fee_plan = db.scalar(
+                    select(ListingFeePlan)
+                    .where(
+                        ListingFeePlan.property_type_id == listing.property_type_id,
+                        ListingFeePlan.town_id.is_(None),
+                        ListingFeePlan.is_active.is_(True),
+                    )
+                    .with_for_update()
+                )
+
+            if fee_plan is not None and fee_plan.amount == 0:
+                now = datetime.now(UTC)
+                next_status = "published"
+                listing.expires_at = now + timedelta(days=fee_plan.validity_days)
 
         listing.lifecycle_status = next_status
         db.add(

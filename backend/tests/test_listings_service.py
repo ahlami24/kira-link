@@ -72,7 +72,7 @@ from app.modules.locations.models import (
     Town,
     TownTranslation,
 )
-from app.modules.payments.models import PaymentOrder
+from app.modules.payments.models import ListingFeePlan, PaymentOrder
 from app.modules.promotions.models import (
     ListingPromotion,
     PromotionPlan,
@@ -164,6 +164,30 @@ def create_listing_data(property_type, area, **overrides):
     data.update(overrides)
 
     return ListingCreate(**data)
+
+
+def create_listing_fee_plan(
+    db_session,
+    owner,
+    property_type,
+    *,
+    amount,
+    validity_days=30,
+    town_id=None,
+):
+    plan = ListingFeePlan(
+        property_type_id=property_type.id,
+        town_id=town_id,
+        version=1,
+        amount=Decimal(amount),
+        currency="ETB",
+        validity_days=validity_days,
+        is_active=True,
+        created_by=owner.id,
+    )
+    db_session.add(plan)
+    db_session.flush()
+    return plan
 
 
 def create_dynamic_field(
@@ -961,7 +985,7 @@ def test_submit_listing_hides_unknown_and_other_owner_listings(db_session):
         submit_listing_for_review(db_session, listing.id, uuid.uuid4())
 
 
-def test_approve_listing_records_review_without_publishing(db_session):
+def test_approve_listing_without_fee_plan_remains_approved_unpaid(db_session):
     owner, property_type, area = create_listing_dependencies(db_session)
     listing = create_listing(
         db_session,
@@ -986,6 +1010,130 @@ def test_approve_listing_records_review_without_publishing(db_session):
     assert review.admin_id == admin.id
     assert review.decision == "approved"
     assert review.reason is None
+
+
+def test_approve_listing_publishes_with_zero_global_fee_plan(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    create_listing_fee_plan(
+        db_session,
+        owner,
+        property_type,
+        amount="0.00",
+        validity_days=45,
+    )
+    admin = create_review_admin(db_session)
+
+    before = datetime.now(UTC)
+    approved = approve_listing(db_session, listing.id, admin.id)
+    after = datetime.now(UTC)
+
+    expires_at = approved.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+
+    assert approved.lifecycle_status == "published"
+    assert before + timedelta(days=45) <= expires_at
+    assert expires_at <= after + timedelta(days=45)
+    assert approved.latest_review_decision == "approved"
+
+
+def test_approve_listing_uses_zero_fee_town_plan_over_global_plan(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    town_id = db_session.scalar(
+        select(Town.id)
+        .select_from(Area)
+        .join(Neighborhood, Area.neighborhood_id == Neighborhood.id)
+        .join(Town, Neighborhood.town_id == Town.id)
+        .where(Area.id == area.id)
+    )
+
+    create_listing_fee_plan(
+        db_session,
+        owner,
+        property_type,
+        amount="100.00",
+        validity_days=30,
+    )
+    create_listing_fee_plan(
+        db_session,
+        owner,
+        property_type,
+        amount="0.00",
+        validity_days=60,
+        town_id=town_id,
+    )
+    admin = create_review_admin(db_session)
+
+    before = datetime.now(UTC)
+    approved = approve_listing(db_session, listing.id, admin.id)
+    after = datetime.now(UTC)
+
+    expires_at = approved.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+
+    assert approved.lifecycle_status == "published"
+    assert before + timedelta(days=60) <= expires_at
+    assert expires_at <= after + timedelta(days=60)
+
+
+def test_approve_listing_does_not_use_zero_global_plan_when_town_fee_is_positive(
+    db_session,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+    listing.lifecycle_status = "pending_review"
+    db_session.commit()
+
+    town_id = db_session.scalar(
+        select(Town.id)
+        .select_from(Area)
+        .join(Neighborhood, Area.neighborhood_id == Neighborhood.id)
+        .join(Town, Neighborhood.town_id == Town.id)
+        .where(Area.id == area.id)
+    )
+
+    create_listing_fee_plan(
+        db_session,
+        owner,
+        property_type,
+        amount="0.00",
+        validity_days=30,
+    )
+    create_listing_fee_plan(
+        db_session,
+        owner,
+        property_type,
+        amount="100.00",
+        validity_days=60,
+        town_id=town_id,
+    )
+    admin = create_review_admin(db_session)
+
+    approved = approve_listing(db_session, listing.id, admin.id)
+
+    assert approved.lifecycle_status == "approved_unpaid"
+    assert approved.expires_at is None
 
 
 def test_reject_listing_normalizes_and_records_reason(db_session):
