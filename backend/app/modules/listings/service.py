@@ -1401,6 +1401,25 @@ def submit_listing_for_review(
                 "Only draft or rejected listings can be submitted for review."
             )
 
+        property_type = _get_active_property_type(
+            db,
+            listing.property_type_id,
+        )
+        _get_active_area(db, listing.area_id)
+        _validate_rental_period(
+            db,
+            listing.property_type_id,
+            listing.rent_period,
+        )
+
+        if (
+            listing.seating_capacity is not None
+            and property_type.category.slug != "halls"
+        ):
+            raise InvalidSeatingCapacityError(
+                "Seating capacity is only allowed for halls."
+            )
+
         _validate_dynamic_field_values(
             db,
             listing.property_type_id,

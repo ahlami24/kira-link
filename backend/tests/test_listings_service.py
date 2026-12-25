@@ -820,6 +820,87 @@ def test_submit_listing_requires_configured_minimum_photo_count(db_session):
     assert listing.lifecycle_status == "draft"
 
 
+@pytest.mark.parametrize(
+    ("inactive_target", "expected_error"),
+    [
+        ("property_type", InvalidPropertyTypeError),
+        ("category", InvalidPropertyTypeError),
+        ("area", InvalidAreaError),
+        ("neighborhood", InvalidAreaError),
+        ("town", InvalidAreaError),
+        ("rental_period", InvalidRentalPeriodError),
+    ],
+)
+def test_submit_listing_rejects_inactive_saved_dependencies(
+    db_session,
+    inactive_target,
+    expected_error,
+):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(property_type, area),
+    )
+
+    if inactive_target == "property_type":
+        property_type.is_active = False
+    elif inactive_target == "category":
+        property_type.category.is_active = False
+    elif inactive_target == "area":
+        area.is_active = False
+    elif inactive_target == "neighborhood":
+        area.neighborhood.is_active = False
+    elif inactive_target == "town":
+        area.neighborhood.town.is_active = False
+    else:
+        period = db_session.scalar(
+            select(PropertyTypeRentalPeriod).where(
+                PropertyTypeRentalPeriod.property_type_id == property_type.id,
+                PropertyTypeRentalPeriod.period == listing.rent_period,
+            )
+        )
+        period.is_active = False
+
+    db_session.flush()
+
+    with pytest.raises(expected_error):
+        submit_listing_for_review(db_session, listing.id, owner.id)
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
+def test_submit_listing_rejects_seating_capacity_for_non_halls_category(
+    db_session,
+):
+    owner, property_type, area = create_listing_dependencies(
+        db_session,
+        category_slug="halls",
+    )
+    listing = create_listing(
+        db_session,
+        owner.id,
+        create_listing_data(
+            property_type,
+            area,
+            seating_capacity=100,
+        ),
+    )
+
+    property_type.category.slug = "residential"
+    db_session.flush()
+
+    with pytest.raises(
+        InvalidSeatingCapacityError,
+        match="Seating capacity is only allowed for halls",
+    ):
+        submit_listing_for_review(db_session, listing.id, owner.id)
+
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
 def test_rejected_listing_can_be_resubmitted_after_adding_photos(db_session):
     user, property_type, area = create_listing_dependencies(db_session)
     listing = create_listing(

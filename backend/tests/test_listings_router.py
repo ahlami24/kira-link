@@ -831,6 +831,101 @@ def test_owner_can_submit_listing_with_minimum_photos(client, db_session):
     assert listing.lifecycle_status == "pending_review"
 
 
+@pytest.mark.parametrize(
+    ("inactive_target", "expected_status"),
+    [
+        ("property_type", 404),
+        ("category", 404),
+        ("area", 404),
+        ("neighborhood", 404),
+        ("town", 404),
+        ("rental_period", 422),
+    ],
+)
+def test_submission_rejects_inactive_saved_dependencies(
+    client,
+    db_session,
+    inactive_target,
+    expected_status,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client,
+        db_session,
+        headers,
+        property_type,
+        area,
+    )
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+
+    if inactive_target == "property_type":
+        property_type.is_active = False
+    elif inactive_target == "category":
+        property_type.category.is_active = False
+    elif inactive_target == "area":
+        area.is_active = False
+    elif inactive_target == "neighborhood":
+        area.neighborhood.is_active = False
+    elif inactive_target == "town":
+        area.neighborhood.town.is_active = False
+    else:
+        period = db_session.scalar(
+            select(PropertyTypeRentalPeriod).where(
+                PropertyTypeRentalPeriod.property_type_id == property_type.id,
+                PropertyTypeRentalPeriod.period == listing.rent_period,
+            )
+        )
+        period.is_active = False
+
+    db_session.commit()
+
+    response = client.post(
+        f"/listings/{listing.id}/submit",
+        headers=headers,
+    )
+
+    assert response.status_code == expected_status
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
+def test_submission_rejects_seating_capacity_for_non_halls_category(
+    client,
+    db_session,
+):
+    _, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(
+        db_session,
+        category_slug="halls",
+    )
+    response = client.post(
+        "/listings",
+        headers=headers,
+        json=listing_payload(
+            property_type,
+            area,
+            seating_capacity=100,
+        ),
+    )
+    assert response.status_code == 201
+    listing = db_session.get(Listing, UUID(response.json()["id"]))
+    add_listing_photos(db_session, listing, settings.MIN_PHOTOS_PER_LISTING)
+
+    property_type.category.slug = "residential"
+    db_session.commit()
+
+    response = client.post(
+        f"/listings/{listing.id}/submit",
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+    assert "Seating capacity is only allowed for halls" in response.json()["detail"]
+    db_session.refresh(listing)
+    assert listing.lifecycle_status == "draft"
+
+
 def test_submission_requires_minimum_photos_without_changing_status(
     client,
     db_session,
