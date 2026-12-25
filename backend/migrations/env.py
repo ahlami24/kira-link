@@ -10,7 +10,7 @@ import app.modules.payments.models  # noqa: F401
 import app.modules.promotions.models  # noqa: F401
 from app.core.config import settings
 from app.core.database import Base
-from app.modules.users.models import User  # noqa: F401
+from app.modules.users.models import AuthSession, RefreshToken, User  # noqa: F401
 
 config = context.config
 

@@ -1,12 +1,13 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token
 from app.main import app
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 
 
 @pytest.fixture
@@ -34,9 +35,19 @@ def create_user(db_session, *, is_admin=False):
     return user
 
 
-def auth_headers(user):
+def auth_headers(db_session, user):
+    auth_session = AuthSession(
+        user_id=user.id,
+        expires_at=datetime.now(UTC)
+        + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+    )
+    db_session.add(auth_session)
+    db_session.flush()
+
     return {
-        "Authorization": f"Bearer {create_access_token(str(user.id))}",
+        "Authorization": (
+            f"Bearer {create_access_token(str(user.id), str(auth_session.id))}"
+        ),
     }
 
 
@@ -45,7 +56,7 @@ def test_admin_can_get_payment_reconciliation(client, db_session):
 
     response = client.get(
         "/admin/payment-reconciliation",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
     )
 
     assert response.status_code == 200
@@ -68,7 +79,7 @@ def test_non_admin_cannot_get_payment_reconciliation(client, db_session):
 
     response = client.get(
         "/admin/payment-reconciliation",
-        headers=auth_headers(user),
+        headers=auth_headers(db_session, user),
     )
 
     assert response.status_code == 403
@@ -101,7 +112,7 @@ def test_invalid_payment_reconciliation_query_is_rejected(client, db_session, pa
 
     response = client.get(
         "/admin/payment-reconciliation",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         params=params,
     )
 

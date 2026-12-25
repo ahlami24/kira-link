@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import jwt
 import pytest
@@ -12,11 +13,26 @@ from app.core.dependencies import (
     get_optional_current_user,
 )
 from app.core.security import create_access_token
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 
 
 def bearer_credentials(token):
     return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+
+
+def create_session(db_session, user, expires_at=None):
+    auth_session = AuthSession(
+        user_id=user.id,
+        expires_at=expires_at or datetime.now(UTC) + timedelta(days=30),
+    )
+    db_session.add(auth_session)
+    db_session.commit()
+    return auth_session
+
+
+def create_session_token(db_session, user):
+    auth_session = create_session(db_session, user)
+    return create_access_token(str(user.id), str(auth_session.id))
 
 
 def test_optional_current_user_returns_none_without_credentials(db_session):
@@ -31,7 +47,8 @@ def test_optional_current_user_returns_active_user(db_session):
     )
     db_session.add(user)
     db_session.commit()
-    credentials = bearer_credentials(create_access_token(str(user.id)))
+
+    credentials = bearer_credentials(create_session_token(db_session, user))
 
     assert get_optional_current_user(credentials, db_session) is user
 
@@ -44,7 +61,8 @@ def test_current_user_returns_active_user_with_valid_credentials(db_session):
     )
     db_session.add(user)
     db_session.commit()
-    credentials = bearer_credentials(create_access_token(str(user.id)))
+
+    credentials = bearer_credentials(create_session_token(db_session, user))
 
     assert get_current_user(credentials, db_session) is user
 
@@ -55,7 +73,8 @@ def test_current_user_returns_active_user_with_valid_credentials(db_session):
         "malformed-token",
         jwt.encode(
             {
-                "sub": "00000000-0000-0000-0000-000000000001",
+                "sub": str(uuid4()),
+                "sid": str(uuid4()),
                 "exp": datetime.now(UTC) - timedelta(minutes=1),
             },
             settings.JWT_SECRET_KEY.get_secret_value(),
@@ -63,21 +82,22 @@ def test_current_user_returns_active_user_with_valid_credentials(db_session):
         ),
         jwt.encode(
             {
-                "sub": "00000000-0000-0000-0000-000000000001",
+                "sub": str(uuid4()),
+                "sid": str(uuid4()),
                 "exp": datetime.now(UTC) + timedelta(minutes=30),
             },
             "wrong-secret-" + "x" * 32,
             algorithm=settings.JWT_ALGORITHM,
         ),
-        create_access_token("not-a-uuid"),
-        create_access_token("00000000-0000-0000-0000-000000000001"),
+        create_access_token("not-a-uuid", str(uuid4())),
+        create_access_token(str(uuid4()), str(uuid4())),
     ],
     ids=[
         "malformed",
         "expired",
         "invalid-signature",
         "invalid-subject",
-        "unknown-user",
+        "unknown-session",
     ],
 )
 def test_optional_current_user_rejects_invalid_tokens(db_session, token):
@@ -98,7 +118,8 @@ def test_optional_current_user_rejects_inactive_user(db_session):
     )
     db_session.add(user)
     db_session.commit()
-    credentials = bearer_credentials(create_access_token(str(user.id)))
+
+    credentials = bearer_credentials(create_session_token(db_session, user))
 
     with pytest.raises(HTTPException) as exc_info:
         get_optional_current_user(credentials, db_session)
@@ -106,6 +127,49 @@ def test_optional_current_user_rejects_inactive_user(db_session):
     assert exc_info.value.status_code == 401
     assert exc_info.value.detail == "Invalid or expired authentication token."
     assert exc_info.value.headers == {"WWW-Authenticate": "Bearer"}
+
+
+def test_optional_current_user_rejects_revoked_session(db_session):
+    user = User(
+        full_name="Revoked Session User",
+        phone_number="+251912345683",
+        password_hash="test-hash",
+    )
+    db_session.add(user)
+    db_session.commit()
+
+    auth_session = create_session(db_session, user)
+    auth_session.revoked_at = datetime.now(UTC)
+    db_session.commit()
+
+    token = create_access_token(str(user.id), str(auth_session.id))
+
+    with pytest.raises(HTTPException) as exc_info:
+        get_optional_current_user(bearer_credentials(token), db_session)
+
+    assert exc_info.value.status_code == 401
+
+
+def test_optional_current_user_rejects_expired_session(db_session):
+    user = User(
+        full_name="Expired Session User",
+        phone_number="+251912345684",
+        password_hash="test-hash",
+    )
+    db_session.add(user)
+    db_session.commit()
+
+    auth_session = create_session(
+        db_session,
+        user,
+        expires_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    token = create_access_token(str(user.id), str(auth_session.id))
+
+    with pytest.raises(HTTPException) as exc_info:
+        get_optional_current_user(bearer_credentials(token), db_session)
+
+    assert exc_info.value.status_code == 401
 
 
 def test_current_user_still_rejects_missing_credentials(db_session):
@@ -124,7 +188,6 @@ def test_admin_user_is_allowed(db_session):
         password_hash="test-hash",
         is_admin=True,
     )
-
     db_session.add(admin)
     db_session.commit()
 
@@ -140,7 +203,6 @@ def test_regular_user_is_forbidden(db_session):
         password_hash="test-hash",
         is_admin=False,
     )
-
     db_session.add(user)
     db_session.commit()
 

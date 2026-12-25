@@ -12,12 +12,14 @@ class Settings(BaseSettings):
 
     JWT_SECRET_KEY: SecretStr
     JWT_ALGORITHM: Literal["HS256"] = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, gt=0)
+    AUTH_SESSION_EXPIRE_DAYS: int = Field(default=30, gt=0)
 
     RECENTLY_RENTED_DISPLAY_DAYS: int = Field(
         default=30,
         gt=0,
     )
+
     # File storage
     STORAGE_PROVIDER: Literal["local", "azure"] = "local"
     LOCAL_STORAGE_PATH: Path = PROJECT_ROOT / "uploads"

@@ -5,6 +5,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token
 from app.main import app
@@ -18,7 +19,7 @@ from app.modules.payments.models import (
     PaymentConfig,
     PaymentOrder,
 )
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 
 
 @pytest.fixture
@@ -46,10 +47,18 @@ def create_user(db_session, name, phone, *, is_admin=False):
     return user
 
 
-def auth_headers(user):
-    return {
-        "Authorization": f"Bearer {create_access_token(str(user.id))}",
-    }
+def auth_headers(db_session, user):
+    auth_session = AuthSession(
+        user_id=user.id,
+        expires_at=datetime.now(UTC)
+        + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+    )
+    db_session.add(auth_session)
+    db_session.flush()
+
+    token = create_access_token(str(user.id), str(auth_session.id))
+
+    return {"Authorization": f"Bearer {token}"}
 
 
 def create_contact_dependencies(db_session):
@@ -155,7 +164,7 @@ def create_paid_contact_order(db_session, customer, listing, admin):
 
 def test_admin_can_create_version_and_list_contact_access_plans(client, db_session):
     _, _, admin, _ = create_contact_dependencies(db_session)
-    headers = auth_headers(admin)
+    headers = auth_headers(db_session, admin)
 
     first_response = client.post(
         "/admin/contact-access-fee-plans",
@@ -196,7 +205,7 @@ def test_admin_can_create_plan_with_custom_access_duration(client, db_session):
 
     response = client.post(
         "/admin/contact-access-fee-plans",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json={"amount": "79.00", "access_duration_days": 12},
     )
 
@@ -226,7 +235,7 @@ def test_contact_access_plan_api_rejects_invalid_terms(
 
     response = client.post(
         "/admin/contact-access-fee-plans",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
         json=payload,
     )
 
@@ -239,7 +248,7 @@ def test_contact_access_plan_routes_require_admin_authorization(client, db_sessi
     assert client.get("/admin/contact-access-fee-plans").status_code == 401
     response = client.get(
         "/admin/contact-access-fee-plans",
-        headers=auth_headers(customer),
+        headers=auth_headers(db_session, customer),
     )
     assert response.status_code == 403
 
@@ -253,7 +262,7 @@ def test_customer_can_create_contact_access_order_with_plan_snapshot(
 
     response = client.post(
         f"/listings/{listing.id}/contact-access/payment-orders",
-        headers=auth_headers(customer),
+        headers=auth_headers(db_session, customer),
     )
 
     assert response.status_code == 201
@@ -275,14 +284,14 @@ def test_active_entitlement_prevents_duplicate_order_charge(client, db_session):
     create_active_fee_plan(db_session, admin)
     create_order = client.post(
         f"/listings/{listing.id}/contact-access/payment-orders",
-        headers=auth_headers(customer),
+        headers=auth_headers(db_session, customer),
     )
     order = db_session.get(PaymentOrder, UUID(create_order.json()["id"]))
     create_entitlement(db_session, customer, listing, order)
 
     response = client.post(
         f"/listings/{listing.id}/contact-access/payment-orders",
-        headers=auth_headers(customer),
+        headers=auth_headers(db_session, customer),
     )
 
     assert response.status_code == 409
@@ -297,7 +306,7 @@ def test_expired_entitlement_allows_new_contact_access_order(client, db_session)
     create_active_fee_plan(db_session, admin)
     first_response = client.post(
         f"/listings/{listing.id}/contact-access/payment-orders",
-        headers=auth_headers(customer),
+        headers=auth_headers(db_session, customer),
     )
     old_order = db_session.get(PaymentOrder, UUID(first_response.json()["id"]))
     old_order.status = "paid"
@@ -306,7 +315,7 @@ def test_expired_entitlement_allows_new_contact_access_order(client, db_session)
 
     response = client.post(
         f"/listings/{listing.id}/contact-access/payment-orders",
-        headers=auth_headers(customer),
+        headers=auth_headers(db_session, customer),
     )
 
     assert response.status_code == 201
@@ -323,7 +332,7 @@ def test_contact_order_requires_authentication_and_active_plan(client, db_sessio
 
     no_plan = client.post(
         f"/listings/{listing.id}/contact-access/payment-orders",
-        headers=auth_headers(customer),
+        headers=auth_headers(db_session, customer),
     )
     assert no_plan.status_code == 409
 
@@ -334,7 +343,7 @@ def test_contact_order_cannot_be_created_for_own_listing(client, db_session):
 
     response = client.post(
         f"/listings/{listing.id}/contact-access/payment-orders",
-        headers=auth_headers(owner),
+        headers=auth_headers(db_session, owner),
     )
 
     assert response.status_code == 403
@@ -348,7 +357,7 @@ def test_customer_with_active_entitlement_can_get_owner_contact(client, db_sessi
 
     response = client.get(
         f"/listings/{listing.id}/contact",
-        headers=auth_headers(customer),
+        headers=auth_headers(db_session, customer),
     )
 
     assert response.status_code == 200
@@ -372,7 +381,7 @@ def test_contact_endpoint_rejects_missing_expired_and_other_customer_access(
 
     no_access = client.get(
         f"/listings/{listing.id}/contact",
-        headers=auth_headers(other_customer),
+        headers=auth_headers(db_session, other_customer),
     )
     assert no_access.status_code == 403
 
@@ -391,7 +400,7 @@ def test_contact_endpoint_rejects_missing_expired_and_other_customer_access(
     )
     expired = client.get(
         f"/listings/{listing.id}/contact",
-        headers=auth_headers(other_customer),
+        headers=auth_headers(db_session, other_customer),
     )
     assert expired.status_code == 403
 
@@ -404,7 +413,7 @@ def test_obsolete_contact_package_routes_are_removed(client, db_session):
 
     response = client.get(
         "/admin/contact-packages",
-        headers=auth_headers(admin),
+        headers=auth_headers(db_session, admin),
     )
 
     assert response.status_code == 404

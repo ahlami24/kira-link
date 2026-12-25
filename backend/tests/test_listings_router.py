@@ -37,7 +37,7 @@ from app.modules.locations.models import (
     Town,
     TownTranslation,
 )
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 from app.modules.users.phone import normalize_phone_number
 
 
@@ -82,6 +82,22 @@ def register_and_login(client, db_session, phone_number="0912345678"):
     return user, {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
+def create_user_headers(db_session, user):
+    auth_session = AuthSession(
+        user_id=user.id,
+        expires_at=datetime.now(UTC)
+        + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+    )
+    db_session.add(auth_session)
+    db_session.commit()
+
+    return {
+        "Authorization": (
+            f"Bearer {create_access_token(str(user.id), str(auth_session.id))}"
+        ),
+    }
+
+
 def create_admin_headers(db_session):
     admin = User(
         full_name="Listing Admin",
@@ -91,10 +107,7 @@ def create_admin_headers(db_session):
     )
     db_session.add(admin)
     db_session.commit()
-    headers = {
-        "Authorization": f"Bearer {create_access_token(str(admin.id))}",
-    }
-    return admin, headers
+    return admin, create_user_headers(db_session, admin)
 
 
 def admin_decision_request(
@@ -658,9 +671,7 @@ def test_owner_cannot_update_another_owners_listing(client, db_session):
     )
     db_session.add(other_owner)
     db_session.commit()
-    other_headers = {
-        "Authorization": f"Bearer {create_access_token(str(other_owner.id))}",
-    }
+    other_headers = create_user_headers(db_session, other_owner)
 
     response = client.patch(
         f"/listings/{listing.id}",
@@ -1007,12 +1018,12 @@ def test_submission_requires_authentication(client, db_session):
 
 
 def test_submission_hides_unknown_and_other_owner_listings(client, db_session):
-    owner, _ = register_and_login(client, db_session)
+    owner, owner_headers = register_and_login(client, db_session)
     property_type, area = create_listing_dependencies(db_session)
     listing = create_listing_for_submission(
         client,
         db_session,
-        {"Authorization": f"Bearer {create_access_token(str(owner.id))}"},
+        owner_headers,
         property_type,
         area,
     )
@@ -1024,9 +1035,7 @@ def test_submission_hides_unknown_and_other_owner_listings(client, db_session):
     )
     db_session.add(other_user)
     db_session.commit()
-    other_headers = {
-        "Authorization": f"Bearer {create_access_token(str(other_user.id))}"
-    }
+    other_headers = create_user_headers(db_session, other_user)
 
     unknown_response = client.post(
         f"/listings/{uuid4()}/submit",
