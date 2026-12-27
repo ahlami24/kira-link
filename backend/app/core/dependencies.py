@@ -65,7 +65,7 @@ def _get_auth_session_from_credentials(
     user = db.scalar(
         select(User).where(
             User.id == user_id,
-            User.is_active.is_(True),
+            User.status == "active",
         )
     )
 
@@ -97,7 +97,7 @@ def get_current_user(
     user = db.scalar(
         select(User).where(
             User.id == auth_session.user_id,
-            User.is_active.is_(True),
+            User.status == "active",
         )
     )
 
@@ -126,7 +126,7 @@ def get_optional_current_user(
     user = db.scalar(
         select(User).where(
             User.id == auth_session.user_id,
-            User.is_active.is_(True),
+            User.status == "active",
         )
     )
 

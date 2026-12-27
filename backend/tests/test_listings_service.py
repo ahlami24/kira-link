@@ -641,6 +641,14 @@ def test_update_listing_availability_transitions_preserve_publication_metadata(
     original_hold = listing.hold_expires_at
     before_update = datetime.now(UTC)
 
+    if initial_status == "rented" and target_status == "available":
+        with pytest.raises(ListingAvailabilityStateConflictError):
+            update_listing_availability(db_session, listing.id, owner.id, target_status)
+        db_session.refresh(listing)
+        assert listing.availability_status == "rented"
+        assert listing.rented_at.replace(tzinfo=UTC) == previous_rented_at
+        return
+
     updated = update_listing_availability(
         db_session,
         listing.id,
@@ -654,16 +662,34 @@ def test_update_listing_availability_transitions_preserve_publication_metadata(
     assert updated.expires_at.replace(tzinfo=UTC) == original_expiry
     assert updated.hold_expires_at.replace(tzinfo=UTC) == original_hold
 
-    if target_status == initial_status:
-        expected_rented_at = previous_rented_at
-        if expected_rented_at is not None:
-            assert updated.rented_at.replace(tzinfo=UTC) == expected_rented_at
-        else:
-            assert updated.rented_at is None
-    elif target_status == "rented":
+    if previous_rented_at is not None:
+        assert updated.rented_at.replace(tzinfo=UTC) == previous_rented_at
+    elif target_status == "rented" and initial_status != "rented":
         assert before_update <= updated.rented_at.replace(tzinfo=UTC) <= after_update
     else:
         assert updated.rented_at is None
+
+
+def test_rented_listing_cannot_be_reactivated_through_unavailable(db_session):
+    owner, property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing(
+        db_session, owner.id, create_listing_data(property_type, area)
+    )
+    listing.lifecycle_status = "published"
+    db_session.commit()
+
+    def set_availability(status):
+        return update_listing_availability(db_session, listing.id, owner.id, status)
+
+    rented_at = set_availability("rented").rented_at
+    assert set_availability("unavailable").rented_at == rented_at
+
+    with pytest.raises(ListingAvailabilityStateConflictError):
+        set_availability("available")
+
+    db_session.refresh(listing)
+    assert listing.availability_status == "unavailable"
+    assert set_availability("rented").rented_at == rented_at
 
 
 @pytest.mark.parametrize(
@@ -3372,6 +3398,88 @@ def test_recently_rented_detail_and_photo_share_visibility_rules(
             None,
             storage,
         )
+
+
+def _assert_rented_listing_visibility(db_session, monkeypatch, listing, visible):
+    photo = add_listing_photos(db_session, listing, 1)[0]
+    db_session.commit()
+    monkeypatch.setattr(
+        "app.modules.listings.service.get_photo_media_type",
+        lambda _content: "image/png",
+    )
+    storage = SimpleNamespace(read=lambda _storage_key: b"image")
+
+    feed = get_recently_rented_listings(db_session, "om")
+    detail = get_public_listing(db_session, listing.id, "om")
+
+    assert get_public_listings(db_session, "om") == []
+    assert [item.id for item in feed] == ([listing.id] if visible else [])
+    assert (detail is not None) is visible
+
+    if visible:
+        get_listing_photo(db_session, listing.id, photo.id, None, storage)
+    else:
+        with pytest.raises(ListingPhotoNotFoundError):
+            get_listing_photo(db_session, listing.id, photo.id, None, storage)
+
+    # The owner keeps access to their own photo either way.
+    get_listing_photo(db_session, listing.id, photo.id, listing.owner_id, storage)
+
+
+@pytest.mark.parametrize(
+    ("hold_offset", "visible"),
+    [(timedelta(hours=1), False), (timedelta(seconds=-1), True)],
+)
+def test_recently_rented_visibility_respects_holds(
+    db_session,
+    monkeypatch,
+    hold_offset,
+    visible,
+):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    now = datetime.now(UTC)
+    listing = create_public_listing(
+        db_session,
+        user,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=now - timedelta(days=1),
+        hold_expires_at=now + hold_offset,
+    )
+
+    _assert_rented_listing_visibility(db_session, monkeypatch, listing, visible)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"lifecycle_status": status}
+        for status in (
+            "draft",
+            "pending_review",
+            "rejected",
+            "approved_unpaid",
+            "expired",
+            "archived",
+        )
+    ]
+    + [{"rented_at": datetime.now(UTC) + timedelta(days=1)}],
+)
+def test_recently_rented_hidden_listings_have_no_public_access(
+    db_session,
+    monkeypatch,
+    overrides,
+):
+    user, property_type, area = create_public_listing_dependencies(db_session)
+    values = {
+        "availability_status": "rented",
+        "rented_at": datetime.now(UTC) - timedelta(days=1),
+        **overrides,
+    }
+    listing = create_public_listing(db_session, user, property_type, area, **values)
+
+    _assert_rented_listing_visibility(db_session, monkeypatch, listing, False)
 
 
 @pytest.mark.parametrize(

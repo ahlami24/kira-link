@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Literal, Self
 
+from cryptography.fernet import Fernet
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -11,6 +12,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str
 
     JWT_SECRET_KEY: SecretStr
+    TOTP_ENCRYPTION_KEY: SecretStr | None = None
     JWT_ALGORITHM: Literal["HS256"] = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, gt=0)
     AUTH_SESSION_EXPIRE_DAYS: int = Field(default=30, gt=0)
@@ -46,6 +48,21 @@ class Settings(BaseSettings):
     def validate_jwt_secret(cls, value: SecretStr) -> SecretStr:
         if len(value.get_secret_value()) < 32:
             raise ValueError("JWT_SECRET_KEY must be at least 32 characters long.")
+        return value
+
+    @field_validator("TOTP_ENCRYPTION_KEY")
+    @classmethod
+    def validate_totp_encryption_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+
+        try:
+            Fernet(value.get_secret_value().encode("ascii"))
+        except (ValueError, UnicodeEncodeError):
+            raise ValueError(
+                "TOTP_ENCRYPTION_KEY must be a valid Fernet key."
+            ) from None
+
         return value
 
     @model_validator(mode="after")

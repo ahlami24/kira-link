@@ -85,9 +85,7 @@ def upgrade() -> None:
     )
 
     op.execute(
-        sa.text(
-            "INSERT INTO listing_photo_configs (id, max_photos) VALUES (1, 5)"
-        )
+        sa.text("INSERT INTO listing_photo_configs (id, max_photos) VALUES (1, 5)")
     )
 
 
