@@ -4,7 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_admin
+from app.core.dependencies import (
+    AdminAuthorizer,
+    get_current_admin,
+    get_current_admin_for_mutation,
+)
 from app.modules.catalogue.schemas import (
     PropertyCategoryCreate,
     PropertyCategoryResponse,
@@ -96,8 +100,9 @@ def list_property_types(
 def create_category_endpoint(
     category_data: PropertyCategoryCreate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return create_category(db, category_data)
     except DuplicateCategorySlugError as exc:
@@ -115,8 +120,9 @@ def update_category_endpoint(
     category_id: UUID,
     category_data: PropertyCategoryUpdate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return update_category(db, category_id, category_data)
     except CategoryNotFoundError as exc:
@@ -134,8 +140,9 @@ def set_category_status_endpoint(
     category_id: UUID,
     status_data: PropertyCategoryStatusUpdate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return set_category_status(db, category_id, status_data)
     except CategoryNotFoundError as exc:
@@ -154,8 +161,9 @@ def create_property_type_endpoint(
     category_id: UUID,
     type_data: PropertyTypeCreate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return create_property_type(db, category_id, type_data)
     except InvalidCategoryError as exc:
@@ -179,8 +187,9 @@ def update_property_type_endpoint(
     property_type_id: UUID,
     type_data: PropertyTypeUpdate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return update_property_type(
             db,
@@ -204,8 +213,9 @@ def set_property_type_status_endpoint(
     property_type_id: UUID,
     status_data: PropertyTypeStatusUpdate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return set_property_type_status(
             db,
@@ -245,8 +255,9 @@ def update_property_type_rental_periods_endpoint(
     property_type_id: UUID,
     config: PropertyTypeRentalPeriodsUpdate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return update_property_type_rental_periods(
             db,
@@ -273,8 +284,9 @@ def update_property_type_rental_periods_endpoint(
 def create_property_field_endpoint(
     field_data: PropertyFieldCreate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return create_property_field(db, field_data)
     except DuplicatePropertyFieldKeyError as exc:
@@ -326,8 +338,9 @@ def update_property_field_configuration_endpoint(
     field_id: UUID,
     config: PropertyFieldConfigurationUpdate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return update_property_field_configuration(db, field_id, config)
     except PropertyFieldNotFoundError as exc:
@@ -350,8 +363,9 @@ def update_property_field_status_endpoint(
     field_id: UUID,
     status_data: PropertyFieldStatusUpdate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return update_property_field_status(db, field_id, status_data)
     except PropertyFieldNotFoundError as exc:
@@ -369,8 +383,9 @@ def update_property_type_fields_endpoint(
     property_type_id: UUID,
     config: PropertyTypeFieldsUpdate,
     db: Session = Depends(get_db),
-    current_admin=Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return update_property_type_fields(db, property_type_id, config)
     except PropertyTypeNotFoundError as exc:

@@ -4,7 +4,10 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_admin
+from app.core.dependencies import (
+    AdminAuthorizer,
+    get_current_admin_for_mutation,
+)
 from app.modules.locations.schemas import (
     AreaResponse,
     NeighborhoodResponse,
@@ -22,7 +25,6 @@ from app.modules.locations.service import (
     get_available_neighborhoods,
     update_town,
 )
-from app.modules.users.models import User
 
 router = APIRouter(
     prefix="/locations",
@@ -48,8 +50,9 @@ def list_towns(
 def create_town_endpoint(
     town_data: TownCreate,
     db: Session = Depends(get_db),
-    current_admin: User = Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return create_town(db, town_data)
     except DuplicateTownSlugError as exc:
@@ -67,8 +70,9 @@ def update_town_endpoint(
     town_id: UUID,
     town_data: TownUpdate,
     db: Session = Depends(get_db),
-    current_admin: User = Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    authorize_admin()
     try:
         return update_town(db, town_id, town_data)
     except TownNotFoundError as exc:

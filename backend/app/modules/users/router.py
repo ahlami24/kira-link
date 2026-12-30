@@ -1,11 +1,11 @@
-from datetime import UTC, datetime
-
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.dependencies import get_current_auth_session, get_current_user
-from app.modules.users.models import AuthSession, RefreshToken, User
+from app.modules.users import service
+from app.modules.users.models import AuthSession, User
+from app.modules.users.rate_limit import RateLimitedError
 from app.modules.users.schemas import (
     RefreshTokenRequest,
     TokenResponse,
@@ -52,10 +52,21 @@ def register(
 )
 def login(
     user_data: UserLogin,
+    request: Request,
     db: Session = Depends(get_db),
 ):
+    # The peer address as the server sees it. Behind a proxy this needs the
+    # server's trusted-proxy setting; forwarded headers are never read here.
+    source = request.client.host if request.client else None
+
     try:
-        tokens = login_user(db, user_data)
+        tokens = login_user(db, user_data, source=source)
+    except RateLimitedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
     except InvalidCredentialsError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -97,18 +108,11 @@ def logout(
     auth_session: AuthSession = Depends(get_current_auth_session),
     db: Session = Depends(get_db),
 ):
-    now = datetime.now(UTC)
-
-    auth_session.revoked_at = now
-    auth_session.revoke_reason = "logout"
-
-    db.execute(
-        RefreshToken.__table__.update()
-        .where(RefreshToken.session_id == auth_session.id)
-        .values(revoked_at=now)
+    service.logout_session(
+        db,
+        user_id=auth_session.user_id,
+        session_id=auth_session.id,
     )
-
-    db.commit()
 
 
 @router.get("/me", response_model=UserResponse)

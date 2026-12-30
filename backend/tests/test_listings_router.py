@@ -39,6 +39,7 @@ from app.modules.locations.models import (
 )
 from app.modules.users.models import AuthSession, User
 from app.modules.users.phone import normalize_phone_number
+from tests.admin_mfa import verify_admin_sessions
 
 
 @pytest.fixture
@@ -87,6 +88,7 @@ def create_user_headers(db_session, user):
         user_id=user.id,
         expires_at=datetime.now(UTC)
         + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+        admin_mfa_verified_at=datetime.now(UTC) if user.is_admin else None,
     )
     db_session.add(auth_session)
     db_session.commit()
@@ -414,6 +416,41 @@ def test_owner_can_update_published_listing_availability(
         assert listing.rented_at is not None
     else:
         assert listing.rented_at is None
+
+
+@pytest.mark.parametrize("path", [["rented"], ["rented", "unavailable"]])
+def test_listing_availability_endpoint_rejects_free_reactivation(
+    client,
+    db_session,
+    path,
+):
+    owner, headers = register_and_login(client, db_session)
+    property_type, area = create_listing_dependencies(db_session)
+    listing = create_listing_for_submission(
+        client, db_session, headers, property_type, area
+    )
+    listing.lifecycle_status = "published"
+    db_session.commit()
+
+    def patch(status):
+        return client.patch(
+            f"/listings/{listing.id}/availability",
+            headers=headers,
+            json={"availability_status": status},
+        )
+
+    for status in path:
+        assert patch(status).status_code == 200
+
+    response = patch("available")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "A rented listing cannot be made available without a new listing payment."
+    )
+    db_session.refresh(listing)
+    assert listing.availability_status == path[-1]
+    assert listing.rented_at is not None
 
 
 def test_listing_availability_endpoint_requires_authentication(client, db_session):
@@ -1507,6 +1544,7 @@ def test_admin_can_retrieve_pending_review_listings(client, db_session):
     admin, headers = register_and_login(client, db_session)
     admin.is_admin = True
     db_session.commit()
+    verify_admin_sessions(db_session, admin)
     property_type, area = create_public_listing_dependencies(db_session)
     listing = create_public_listing(
         db_session,
@@ -1573,6 +1611,7 @@ def test_pending_review_queue_excludes_other_lifecycle_states(client, db_session
     admin, headers = register_and_login(client, db_session)
     admin.is_admin = True
     db_session.commit()
+    verify_admin_sessions(db_session, admin)
     property_type, area = create_public_listing_dependencies(db_session)
 
     for lifecycle_status in [
@@ -1612,6 +1651,7 @@ def test_pending_review_queue_returns_empty_list(client, db_session):
     admin, headers = register_and_login(client, db_session)
     admin.is_admin = True
     db_session.commit()
+    verify_admin_sessions(db_session, admin)
 
     response = client.get(
         "/listings/admin/pending-review",
@@ -1987,6 +2027,30 @@ def test_recently_rented_endpoint_returns_recent_listings(
     detail_response = client.get(f"/listings/{listing.id}")
     assert detail_response.status_code == 200
     assert detail_response.json()["availability_status"] == "rented"
+
+
+def test_held_rented_listing_is_hidden_from_public_endpoints(client, db_session):
+    owner, _ = register_and_login(client, db_session)
+    property_type, area = create_public_listing_dependencies(db_session)
+    listing = create_public_listing(
+        db_session,
+        owner,
+        property_type,
+        area,
+        availability_status="rented",
+        rented_at=datetime.now(UTC) - timedelta(days=1),
+        hold_expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    photo = add_listing_photos(db_session, listing, 1)[0]
+    db_session.commit()
+
+    feed = client.get("/listings/recently-rented")
+
+    assert feed.status_code == 200
+    assert feed.json() == []
+    assert client.get(f"/listings/{listing.id}").status_code == 404
+    photo_url = f"/listings/{listing.id}/photos/{photo.id}/file"
+    assert client.get(photo_url).status_code == 404
 
 
 def test_public_listing_rejects_unsupported_locale(client):

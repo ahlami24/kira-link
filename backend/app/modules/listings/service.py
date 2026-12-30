@@ -1364,10 +1364,20 @@ def update_listing_availability(
             db.refresh(listing)
             return listing
 
-        listing.availability_status = availability_status
-        listing.rented_at = (
-            datetime.now(UTC) if availability_status == "rented" else None
+        # rented_at is rental history: once set it is never cleared, so going
+        # through "unavailable" cannot reopen a rented listing without payment.
+        has_been_rented = (
+            listing.rented_at is not None or listing.availability_status == "rented"
         )
+        if availability_status == "available" and has_been_rented:
+            raise ListingAvailabilityStateConflictError(
+                "A rented listing cannot be made available without a new "
+                "listing payment."
+            )
+
+        listing.availability_status = availability_status
+        if availability_status == "rented" and listing.rented_at is None:
+            listing.rented_at = datetime.now(UTC)
         db.commit()
         db.refresh(listing)
         return listing
@@ -1623,7 +1633,7 @@ def _public_listing_statement():
             selectinload(Town.translations),
         )
         .where(
-            User.is_active.is_(True),
+            User.status == "active",
             PropertyCategory.is_active.is_(True),
             PropertyType.is_active.is_(True),
             Town.is_active.is_(True),
@@ -1753,12 +1763,16 @@ def _build_public_listing(
     )
 
 
+def _not_held_condition(now: datetime):
+    return or_(Listing.hold_expires_at.is_(None), Listing.hold_expires_at <= now)
+
+
 def _public_available_listing_condition(now: datetime):
     return and_(
         Listing.lifecycle_status == "published",
         Listing.availability_status == "available",
         or_(Listing.expires_at.is_(None), Listing.expires_at > now),
-        or_(Listing.hold_expires_at.is_(None), Listing.hold_expires_at <= now),
+        _not_held_condition(now),
     )
 
 
@@ -1770,6 +1784,7 @@ def _recently_rented_listing_condition(now: datetime):
         Listing.rented_at.is_not(None),
         Listing.rented_at >= cutoff,
         Listing.rented_at <= now,
+        _not_held_condition(now),
     )
 
 

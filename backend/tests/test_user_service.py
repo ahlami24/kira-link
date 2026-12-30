@@ -1,16 +1,28 @@
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from app.core.security import decode_access_token, hash_refresh_token, verify_password
-from app.modules.users.models import AuthSession, RefreshToken
+from app.modules.users.models import (
+    AccountStatusAudit,
+    AuthSession,
+    RefreshToken,
+)
 from app.modules.users.schemas import UserLogin, UserProfileUpdate, UserRegister
 from app.modules.users.service import (
+    AccountNotFoundError,
+    AccountProtectionError,
+    AdminAuthorizationError,
     DuplicateEmailError,
     DuplicateUserError,
     EmptyProfileUpdateError,
+    InvalidAccountStatusTransitionError,
     InvalidCredentialsError,
     InvalidRefreshTokenError,
+    change_account_status,
     login_user,
     refresh_access_tokens,
     register_user,
@@ -396,3 +408,388 @@ def test_refresh_token_reuse_revokes_entire_session(db_session):
 
     assert len(refresh_tokens) == 2
     assert all(token.revoked_at is not None for token in refresh_tokens)
+
+
+def _create_admin(db_session):
+    admin = register_user(
+        db_session,
+        UserRegister(
+            full_name="Test Admin",
+            phone_number="0912345679",
+            password="securepass123",
+        ),
+    )
+    admin.is_admin = True
+    db_session.commit()
+    return admin
+
+
+def test_suspend_account_records_audit_and_revokes_all_sessions(db_session):
+    admin = _create_admin(db_session)
+    target = register_user(
+        db_session,
+        UserRegister(
+            full_name="Target User",
+            phone_number="0912345680",
+            password="securepass123",
+        ),
+    )
+
+    first_tokens = login_user(
+        db_session,
+        UserLogin(
+            phone_number=target.phone_number,
+            password="securepass123",
+        ),
+    )
+    second_tokens = login_user(
+        db_session,
+        UserLogin(
+            phone_number=target.phone_number,
+            password="securepass123",
+        ),
+    )
+
+    updated = change_account_status(
+        db_session,
+        target_user_id=target.id,
+        actor=admin,
+        new_status="suspended",
+        reason="Policy violation",
+    )
+
+    assert updated.status == "suspended"
+    assert updated.is_active is False
+
+    audits = (
+        db_session.query(AccountStatusAudit).filter_by(target_user_id=target.id).all()
+    )
+    assert len(audits) == 1
+    assert audits[0].actor_user_id == admin.id
+    assert audits[0].previous_status == "active"
+    assert audits[0].new_status == "suspended"
+    assert audits[0].reason == "Policy violation"
+
+    sessions = db_session.query(AuthSession).filter_by(user_id=target.id).all()
+    assert len(sessions) == 2
+    assert all(session.revoked_at is not None for session in sessions)
+    assert all(session.revoke_reason == "account_suspended" for session in sessions)
+
+    refresh_tokens = (
+        db_session.query(RefreshToken)
+        .join(AuthSession)
+        .filter(AuthSession.user_id == target.id)
+        .all()
+    )
+    assert len(refresh_tokens) == 2
+    assert all(token.revoked_at is not None for token in refresh_tokens)
+
+    with pytest.raises(InvalidRefreshTokenError):
+        refresh_access_tokens(db_session, first_tokens["refresh_token"])
+
+    with pytest.raises(InvalidRefreshTokenError):
+        refresh_access_tokens(db_session, second_tokens["refresh_token"])
+
+
+def test_reactivate_suspended_account_does_not_restore_sessions(db_session):
+    admin = _create_admin(db_session)
+    target, tokens = _create_authenticated_session(db_session)
+
+    change_account_status(
+        db_session,
+        target_user_id=target.id,
+        actor=admin,
+        new_status="suspended",
+        reason="Temporary review",
+    )
+
+    reactivated = change_account_status(
+        db_session,
+        target_user_id=target.id,
+        actor=admin,
+        new_status="active",
+        reason="Review completed",
+    )
+
+    assert reactivated.status == "active"
+
+    auth_session = db_session.query(AuthSession).one()
+    assert auth_session.revoked_at is not None
+
+    with pytest.raises(InvalidRefreshTokenError):
+        refresh_access_tokens(db_session, tokens["refresh_token"])
+
+    audits = (
+        db_session.query(AccountStatusAudit)
+        .filter_by(target_user_id=target.id)
+        .order_by(AccountStatusAudit.created_at)
+        .all()
+    )
+    assert len(audits) == 2
+    assert [(a.previous_status, a.new_status) for a in audits] == [
+        ("active", "suspended"),
+        ("suspended", "active"),
+    ]
+
+
+def test_deleted_account_cannot_be_reactivated(db_session):
+    admin = _create_admin(db_session)
+    target = register_user(
+        db_session,
+        UserRegister(
+            full_name="Deleted User",
+            phone_number="0912345681",
+            password="securepass123",
+        ),
+    )
+
+    deleted = change_account_status(
+        db_session,
+        target_user_id=target.id,
+        actor=admin,
+        new_status="deleted",
+        reason="User requested account deletion",
+    )
+
+    assert deleted.status == "deleted"
+
+    with pytest.raises(InvalidAccountStatusTransitionError):
+        change_account_status(
+            db_session,
+            target_user_id=target.id,
+            actor=admin,
+            new_status="active",
+            reason="Attempted restoration",
+        )
+
+    assert (
+        db_session.query(AccountStatusAudit).filter_by(target_user_id=target.id).count()
+        == 1
+    )
+
+
+def test_reject_account_status_change_by_non_admin(db_session):
+    actor = register_user(
+        db_session,
+        UserRegister(
+            full_name="Regular User",
+            phone_number="0912345682",
+            password="securepass123",
+        ),
+    )
+    target = register_user(
+        db_session,
+        UserRegister(
+            full_name="Target User",
+            phone_number="0912345683",
+            password="securepass123",
+        ),
+    )
+
+    with pytest.raises(AdminAuthorizationError):
+        change_account_status(
+            db_session,
+            target_user_id=target.id,
+            actor=actor,
+            new_status="suspended",
+            reason="Unauthorized attempt",
+        )
+
+    assert target.status == "active"
+    assert db_session.query(AccountStatusAudit).count() == 0
+
+
+def test_reject_account_status_change_for_missing_user(db_session):
+    admin = _create_admin(db_session)
+
+    with pytest.raises(AccountNotFoundError):
+        change_account_status(
+            db_session,
+            target_user_id=uuid.uuid4(),
+            actor=admin,
+            new_status="suspended",
+            reason="Missing account",
+        )
+
+    assert db_session.query(AccountStatusAudit).count() == 0
+
+
+@pytest.mark.parametrize(
+    ("new_status", "reason"),
+    [
+        ("unknown", "Invalid status"),
+        ("suspended", ""),
+        ("suspended", "   "),
+        ("suspended", "x" * 501),
+    ],
+)
+def test_reject_invalid_account_status_request(
+    db_session,
+    new_status,
+    reason,
+):
+    admin = _create_admin(db_session)
+    target = register_user(
+        db_session,
+        UserRegister(
+            full_name="Target User",
+            phone_number="0912345684",
+            password="securepass123",
+        ),
+    )
+
+    with pytest.raises(InvalidAccountStatusTransitionError):
+        change_account_status(
+            db_session,
+            target_user_id=target.id,
+            actor=admin,
+            new_status=new_status,
+            reason=reason,
+        )
+
+    assert target.status == "active"
+    assert db_session.query(AccountStatusAudit).count() == 0
+
+
+def test_account_status_change_rolls_back_if_audit_insert_fails(db_session):
+    admin = _create_admin(db_session)
+    target, _ = _create_authenticated_session(db_session)
+
+    db_session.execute(
+        text("""
+            CREATE TRIGGER reject_account_audit_insert
+            BEFORE INSERT ON account_status_audits
+            BEGIN
+                SELECT RAISE(ABORT, 'audit insert blocked');
+            END;
+        """)
+    )
+    db_session.commit()
+
+    with pytest.raises(IntegrityError):
+        change_account_status(
+            db_session,
+            target_user_id=target.id,
+            actor=admin,
+            new_status="suspended",
+            reason="Test rollback",
+        )
+
+    db_session.expire_all()
+
+    persisted_target = db_session.get(type(target), target.id)
+    assert persisted_target.status == "active"
+
+    auth_session = db_session.query(AuthSession).filter_by(user_id=target.id).one()
+    assert auth_session.revoked_at is None
+    assert auth_session.revoke_reason is None
+
+    refresh_token = (
+        db_session.query(RefreshToken).filter_by(session_id=auth_session.id).one()
+    )
+    assert refresh_token.revoked_at is None
+
+    assert (
+        db_session.query(AccountStatusAudit).filter_by(target_user_id=target.id).count()
+        == 0
+    )
+
+
+def _create_second_admin(db_session):
+    admin = register_user(
+        db_session,
+        UserRegister(
+            full_name="Second Admin",
+            phone_number="0912345690",
+            password="securepass123",
+        ),
+    )
+    admin.is_admin = True
+    db_session.commit()
+    return admin
+
+
+def _assert_refused_without_side_effects(db_session, admin, new_status, message):
+    login_user(
+        db_session,
+        UserLogin(phone_number="0912345679", password="securepass123"),
+    )
+
+    with pytest.raises(AccountProtectionError, match=message):
+        change_account_status(
+            db_session,
+            target_user_id=admin.id,
+            actor=admin,
+            new_status=new_status,
+            reason="Refused change",
+        )
+
+    db_session.expire_all()
+    assert admin.status == "active"
+    assert db_session.query(AccountStatusAudit).count() == 0
+    session = db_session.query(AuthSession).filter_by(user_id=admin.id).one()
+    assert session.revoked_at is None
+    token = db_session.query(RefreshToken).filter_by(session_id=session.id).one()
+    assert token.revoked_at is None
+
+
+@pytest.mark.parametrize("new_status", ["suspended", "deleted"])
+def test_admin_cannot_suspend_or_delete_self(db_session, new_status):
+    admin = _create_admin(db_session)
+    _create_second_admin(db_session)
+
+    _assert_refused_without_side_effects(
+        db_session, admin, new_status, "your own account"
+    )
+
+
+@pytest.mark.parametrize("new_status", ["suspended", "deleted"])
+def test_last_active_admin_cannot_be_suspended_or_deleted(db_session, new_status):
+    admin = _create_admin(db_session)
+    other = _create_second_admin(db_session)
+    change_account_status(
+        db_session,
+        target_user_id=other.id,
+        actor=admin,
+        new_status="suspended",
+        reason="Leave one active administrator",
+    )
+    db_session.query(AccountStatusAudit).delete()
+    db_session.commit()
+
+    _assert_refused_without_side_effects(
+        db_session, admin, new_status, "last active administrator"
+    )
+
+
+@pytest.mark.parametrize("new_status", ["suspended", "deleted"])
+def test_admin_can_suspend_or_delete_another_admin(db_session, new_status):
+    admin = _create_admin(db_session)
+    other = _create_second_admin(db_session)
+
+    updated = change_account_status(
+        db_session,
+        target_user_id=other.id,
+        actor=admin,
+        new_status=new_status,
+        reason="Another active administrator remains",
+    )
+
+    assert updated.status == new_status
+    assert db_session.query(AccountStatusAudit).count() == 1
+
+
+def test_admin_can_reactivate_suspended_admin(db_session):
+    admin = _create_admin(db_session)
+    other = _create_second_admin(db_session)
+
+    for new_status in ("suspended", "active"):
+        updated = change_account_status(
+            db_session,
+            target_user_id=other.id,
+            actor=admin,
+            new_status=new_status,
+            reason="Round trip",
+        )
+
+    assert updated.status == "active"

@@ -18,9 +18,13 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import (
+    AdminAuthorizer,
     get_current_admin,
+    get_current_admin_for_mutation,
+    get_current_auth_session,
     get_current_user,
     get_storage_backend,
+    has_admin_access,
 )
 from app.modules.payments import service
 from app.modules.payments.evidence_validation import (
@@ -55,7 +59,7 @@ from app.modules.payments.schemas import (
     PromotionTypeStatusUpdate,
 )
 from app.modules.promotions.models import PromotionType
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 from app.shared.storage.base import StorageBackend
 
 router = APIRouter(tags=["Payments"])
@@ -69,8 +73,11 @@ router = APIRouter(tags=["Payments"])
 def create_listing_fee_plan(
     payload: ListingFeePlanCreate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    admin = authorize_admin()
     try:
         return service.create_listing_fee_plan(
             db,
@@ -170,8 +177,11 @@ def update_listing_fee_plan_status(
     plan_id: UUID,
     payload: ListingFeePlanStatusUpdate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    authorize_admin()
     try:
         return service.update_listing_fee_plan_status(
             db,
@@ -212,8 +222,11 @@ def update_listing_fee_plan_status(
 def create_contact_access_fee_plan(
     payload: ContactAccessFeePlanCreate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    admin = authorize_admin()
     try:
         return service.create_contact_access_fee_plan(
             db,
@@ -248,8 +261,11 @@ def update_contact_access_fee_plan_status(
     plan_id: UUID,
     payload: ContactAccessFeePlanStatusUpdate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    authorize_admin()
     try:
         return service.update_contact_access_fee_plan_status(
             db,
@@ -293,8 +309,11 @@ def get_payment_config(
 def update_payment_config(
     payload: PaymentConfigUpdate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    admin = authorize_admin()
     try:
         return service.update_payment_config(
             db,
@@ -736,6 +755,7 @@ def get_payment_attempt_evidence(
     attempt_id: UUID,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
+    auth_session: Annotated[AuthSession, Depends(get_current_auth_session)],
     storage: Annotated[StorageBackend, Depends(get_storage_backend)],
 ):
     try:
@@ -743,7 +763,7 @@ def get_payment_attempt_evidence(
             db,
             attempt_id=attempt_id,
             user_id=current_user.id,
-            is_admin=current_user.is_admin,
+            is_admin=has_admin_access(current_user, auth_session),
             storage=storage,
         )
 
@@ -783,8 +803,11 @@ def confirm_payment_attempt(
     attempt_id: UUID,
     payload: PaymentAttemptConfirm,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    admin = authorize_admin()
     try:
         return service.confirm_payment_attempt(
             db,
@@ -822,8 +845,11 @@ def reject_payment_attempt(
     attempt_id: UUID,
     payload: PaymentAttemptReject,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    admin = authorize_admin()
     try:
         return service.reject_payment_attempt(
             db,
@@ -865,8 +891,11 @@ def reject_payment_attempt(
 def create_promotion_type(
     payload: PromotionTypeCreate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    admin = authorize_admin()
     try:
         return service.create_promotion_type(
             db,
@@ -903,8 +932,11 @@ def update_promotion_type_status(
     promotion_type_id: UUID,
     payload: PromotionTypeStatusUpdate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    authorize_admin()
     try:
         return service.update_promotion_type_status(
             db,
@@ -927,8 +959,11 @@ def create_promotion_plan(
     promotion_type_id: UUID,
     payload: PromotionPlanCreate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    admin = authorize_admin()
     try:
         return service.create_promotion_plan(
             db,
@@ -979,8 +1014,11 @@ def update_promotion_plan_status(
     plan_id: UUID,
     payload: PromotionPlanStatusUpdate,
     db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(get_current_admin)],
+    authorize_admin: Annotated[
+        AdminAuthorizer, Depends(get_current_admin_for_mutation)
+    ],
 ):
+    authorize_admin()
     try:
         return service.update_promotion_plan_status(
             db,

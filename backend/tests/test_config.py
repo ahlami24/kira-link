@@ -1,4 +1,5 @@
 import pytest
+from cryptography.fernet import Fernet
 from pydantic import SecretStr, ValidationError
 
 from app.core.config import Settings
@@ -111,4 +112,35 @@ def test_rejects_invalid_photo_limits(field, value):
             DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
             JWT_SECRET_KEY=SecretStr("x" * 32),
             **{field: value},
+        )
+
+
+def test_totp_encryption_key_is_optional_during_rollout():
+    settings = Settings(
+        DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+        JWT_SECRET_KEY=SecretStr("x" * 32),
+    )
+
+    assert settings.TOTP_ENCRYPTION_KEY is None
+
+
+def test_accepts_valid_totp_encryption_key():
+    key = Fernet.generate_key().decode("ascii")
+    settings = Settings(
+        DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+        JWT_SECRET_KEY=SecretStr("x" * 32),
+        TOTP_ENCRYPTION_KEY=SecretStr(key),
+    )
+
+    assert settings.TOTP_ENCRYPTION_KEY is not None
+    assert settings.TOTP_ENCRYPTION_KEY.get_secret_value() == key
+
+
+@pytest.mark.parametrize("key", ["invalid", "x" * 44, "not-a-fernet-key"])
+def test_rejects_invalid_totp_encryption_key(key):
+    with pytest.raises(ValidationError):
+        Settings(
+            DATABASE_URL="postgresql+psycopg://test:test@localhost/test",
+            JWT_SECRET_KEY=SecretStr("x" * 32),
+            TOTP_ENCRYPTION_KEY=SecretStr(key),
         )

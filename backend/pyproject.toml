@@ -22,6 +22,8 @@ dependencies = [
     "azure-storage-blob>=12.31.1",
     "pillow>=13.0.0",
     "pypdf>=7.4.2",
+    "pyotp>=2.12.5",
+    "cryptography>=51.0.1",
 ]
 
 [project.optional-dependencies]

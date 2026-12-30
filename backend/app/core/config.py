@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Literal, Self
 
+from cryptography.fernet import Fernet
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -11,6 +12,8 @@ class Settings(BaseSettings):
     DATABASE_URL: str
 
     JWT_SECRET_KEY: SecretStr
+    TOTP_ENCRYPTION_KEY: SecretStr | None = None
+    AUTH_ATTEMPT_HASH_KEY: SecretStr | None = None
     JWT_ALGORITHM: Literal["HS256"] = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, gt=0)
     AUTH_SESSION_EXPIRE_DAYS: int = Field(default=30, gt=0)
@@ -48,6 +51,51 @@ class Settings(BaseSettings):
             raise ValueError("JWT_SECRET_KEY must be at least 32 characters long.")
         return value
 
+    @field_validator("TOTP_ENCRYPTION_KEY", "AUTH_ATTEMPT_HASH_KEY", mode="before")
+    @classmethod
+    def treat_empty_key_as_missing(cls, value):
+        return None if value == "" else value
+
+    @field_validator("AUTH_ATTEMPT_HASH_KEY")
+    @classmethod
+    def validate_attempt_hash_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and len(value.get_secret_value().encode()) < 32:
+            raise ValueError("AUTH_ATTEMPT_HASH_KEY must be at least 32 bytes long.")
+        return value
+
+    @field_validator("TOTP_ENCRYPTION_KEY")
+    @classmethod
+    def validate_totp_encryption_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+
+        try:
+            Fernet(value.get_secret_value().encode("ascii"))
+        except (ValueError, UnicodeEncodeError):
+            raise ValueError(
+                "TOTP_ENCRYPTION_KEY must be a valid Fernet key."
+            ) from None
+
+        return value
+
+    @model_validator(mode="after")
+    def validate_keys_are_distinct(self) -> Self:
+        keys = [
+            key.get_secret_value()
+            for key in (
+                self.JWT_SECRET_KEY,
+                self.TOTP_ENCRYPTION_KEY,
+                self.AUTH_ATTEMPT_HASH_KEY,
+            )
+            if key is not None
+        ]
+        if len(keys) != len(set(keys)):
+            raise ValueError(
+                "JWT_SECRET_KEY, TOTP_ENCRYPTION_KEY and AUTH_ATTEMPT_HASH_KEY "
+                "must all be different."
+            )
+        return self
+
     @model_validator(mode="after")
     def validate_azure_storage_connection_string(self) -> Self:
         connection_string = self.AZURE_STORAGE_CONNECTION_STRING
@@ -61,6 +109,8 @@ class Settings(BaseSettings):
         return self
 
     model_config = SettingsConfigDict(
+        # Never print rejected values (secrets) in validation errors.
+        hide_input_in_errors=True,
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",

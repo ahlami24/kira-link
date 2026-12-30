@@ -52,6 +52,7 @@ def auth_headers(db_session, user):
         user_id=user.id,
         expires_at=datetime.now(UTC)
         + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+        admin_mfa_verified_at=datetime.now(UTC) if user.is_admin else None,
     )
     db_session.add(auth_session)
     db_session.flush()

@@ -24,6 +24,7 @@ from app.modules.listings.photo_validation import (
 )
 from app.modules.locations.models import Area, Neighborhood, Town
 from app.modules.users.models import User
+from tests.admin_mfa import verify_admin_sessions
 
 
 class FakeStorage:
@@ -651,6 +652,7 @@ def test_admin_can_retrieve_pending_review_photo(
     )
     admin.is_admin = True
     db_session.commit()
+    verify_admin_sessions(db_session, admin)
     photo = add_photo(db_session, listing, photo_storage)
     content = make_image("JPEG")
     photo_storage.saved[photo.storage_key] = content
@@ -1372,3 +1374,46 @@ def test_reorder_request_schema_requires_photo_ids_and_forbids_extra_fields(
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("verified_age", "expected"),
+    [(None, 404), (timedelta(hours=13), 404), (timedelta(hours=1), 200)],
+    ids=["never-verified", "expired", "verified"],
+)
+def test_admin_needs_valid_mfa_for_pending_review_photos(
+    client, db_session, photo_storage, verified_age, expected
+):
+    owner, _ = register_and_login(client, db_session)
+    listing = create_listing(db_session, owner, lifecycle_status="pending_review")
+    admin, headers = register_and_login(
+        client, db_session, phone_number="0912345679", full_name="Photo Admin"
+    )
+    admin.is_admin = True
+    db_session.commit()
+    if verified_age is not None:
+        verify_admin_sessions(
+            db_session, admin, verified_at=datetime.now(UTC) - verified_age
+        )
+    photo = add_photo(db_session, listing, photo_storage)
+    photo_storage.saved[photo.storage_key] = make_image("JPEG")
+
+    response = retrieve_photo(client, listing.id, photo.id, headers)
+
+    assert response.status_code == expected
+
+
+@pytest.mark.parametrize("lifecycle_status", ["draft", "pending_review", "published"])
+def test_unverified_admin_keeps_owner_and_public_photo_access(
+    client, db_session, photo_storage, lifecycle_status
+):
+    admin, headers = register_and_login(client, db_session)
+    admin.is_admin = True
+    db_session.commit()
+    listing = create_listing(db_session, admin, lifecycle_status=lifecycle_status)
+    photo = add_photo(db_session, listing, photo_storage)
+    photo_storage.saved[photo.storage_key] = make_image("JPEG")
+
+    assert retrieve_photo(client, listing.id, photo.id, headers).status_code == 200
+    if lifecycle_status == "published":
+        assert retrieve_photo(client, listing.id, photo.id).status_code == 200

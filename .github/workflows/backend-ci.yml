@@ -1,0 +1,79 @@
+name: Backend CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: kiralink_ci
+          POSTGRES_PASSWORD: kiralink_ci
+          POSTGRES_DB: kiralink_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kiralink_ci -d kiralink_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    env:
+      # Throwaway values for this job only; none of these are secrets.
+      DATABASE_URL: sqlite:///./ci-unused.db
+      JWT_SECRET_KEY: ci-only-jwt-secret-not-used-anywhere-else
+      TEST_POSTGRES_URL: postgresql+psycopg://kiralink_ci:kiralink_ci@localhost:5432/kiralink_ci
+
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.32"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+
+      - name: Ruff lint
+        run: uv run --no-sync ruff check .
+
+      - name: Ruff format
+        run: uv run --no-sync ruff format --check .
+
+      - name: Run tests
+        run: uv run --no-sync pytest -q -rs --junitxml=pytest-report.xml
+
+      - name: Fail if any test was skipped
+        run: |
+          uv run --no-sync python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suites = list(ET.parse("pytest-report.xml").iter("testsuite"))
+          total = sum(int(suite.get("tests", 0)) for suite in suites)
+          skipped = sum(int(suite.get("skipped", 0)) for suite in suites)
+          print(f"tests={total} skipped={skipped}")
+          if total == 0 or skipped:
+              sys.exit("No test may be skipped, including the PostgreSQL tests.")
+          EOF

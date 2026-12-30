@@ -17,6 +17,7 @@ from app.modules.catalogue.schemas import (
 )
 from app.modules.catalogue.service import create_category, create_property_type
 from app.modules.users.models import User
+from tests.admin_mfa import verify_admin_sessions
 
 
 @pytest.fixture
@@ -54,6 +55,7 @@ def create_admin_headers(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     assert login.status_code == 200
 
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -531,6 +533,7 @@ def test_admin_can_create_category(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
 
     response = client.post(
@@ -572,6 +575,7 @@ def test_admin_can_update_category(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -680,6 +684,7 @@ def test_admin_cannot_create_duplicate_category_slug(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -729,6 +734,7 @@ def test_admin_can_create_property_type(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
 
     # Create a parent category.
@@ -792,6 +798,7 @@ def test_admin_cannot_create_duplicate_property_type_slug(
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -905,6 +912,7 @@ def test_admin_cannot_create_property_type_for_unknown_category(
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
 
     unknown_category_id = "00000000-0000-0000-0000-000000000001"
@@ -949,6 +957,7 @@ def test_admin_cannot_create_property_type_for_inactive_category(
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -1071,6 +1080,7 @@ def test_admin_cannot_update_nonexistent_category(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
 
     response = client.patch(
@@ -1107,6 +1117,7 @@ def test_admin_can_deactivate_category(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -1213,6 +1224,7 @@ def test_admin_cannot_change_status_of_nonexistent_category(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
 
     response = client.patch(
@@ -1245,6 +1257,7 @@ def test_category_status_preserves_property_type_status(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -1321,6 +1334,7 @@ def test_admin_can_deactivate_property_type(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     category = create_category(
@@ -1380,6 +1394,7 @@ def test_admin_can_reactivate_property_type(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     category = create_category(
@@ -1522,6 +1537,7 @@ def test_admin_cannot_change_status_of_nonexistent_property_type(client, db_sess
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     category = create_category(
@@ -1566,6 +1582,7 @@ def test_admin_cannot_change_property_type_status_through_wrong_category(
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     category = create_category(
@@ -1670,6 +1687,7 @@ def test_admin_can_update_property_type_rental_periods(client, db_session):
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     category = create_category(
@@ -1782,6 +1800,7 @@ def test_update_property_type_rental_periods_rejects_missing_periods(
             "password": "SecurePass123!",
         },
     )
+    verify_admin_sessions(db_session, admin)
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     response = client.put(
