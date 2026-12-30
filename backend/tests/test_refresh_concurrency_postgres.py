@@ -13,13 +13,16 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy import select, text
 
+from app.core.security import hash_password
 from app.modules.users import service
 from app.modules.users.models import (
     AccountStatusAudit,
+    AuthAttempt,
     AuthSession,
     RefreshToken,
     User,
 )
+from app.modules.users.rate_limit import RateLimitedError
 from app.modules.users.schemas import UserLogin, UserRegister
 
 PHONE = "+251911000001"
@@ -274,3 +277,62 @@ def test_mutual_admin_status_changes_do_not_deadlock(pg, new_status):
     for auth_session in auth_sessions:
         revoked = auth_session.revoked_at is not None
         assert revoked is (auth_session.user_id == audit.target_user_id)
+
+
+def _login_once(sessions, password):
+    with sessions() as db:
+        try:
+            service.login_user(
+                db,
+                UserLogin(phone_number=PHONE, password=password),
+                source="203.0.113.1",
+            )
+        except service.InvalidCredentialsError:
+            return "invalid"
+        except RateLimitedError:
+            return "limited"
+    return "ok"
+
+
+def test_parallel_wrong_passwords_cannot_exceed_the_limit(pg):
+    sessions, _ = pg
+    _register_user(sessions)
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(
+            pool.map(lambda _: _login_once(sessions, "wrong-password"), range(20))
+        )
+
+    assert sorted(results) == ["invalid"] * 5 + ["limited"] * 15
+    with sessions() as db:
+        outcomes = db.scalars(select(AuthAttempt.outcome)).all()
+    assert outcomes == ["failure"] * 15
+
+
+def test_login_rejects_a_password_changed_after_it_was_verified(pg):
+    sessions, name = pg
+    user_id = _register_user(sessions)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with _user_row_locked(sessions, user_id) as blocker:
+            # Login has verified the old password and is waiting for the lock.
+            future = pool.submit(_login_once, sessions, PASSWORD)
+            _wait_for_blocked(sessions, name, 1)
+            user = blocker.get(User, user_id)
+            user.password_hash = hash_password("replacement-password")
+            blocker.commit()
+        assert future.result(timeout=15) == "invalid"
+
+    with sessions() as db:
+        assert db.scalars(select(AuthSession)).all() == []
+        assert set(db.scalars(select(AuthAttempt.outcome))) == {"failure"}
+
+
+def test_failed_attempt_is_visible_to_other_connections(pg):
+    sessions, _ = pg
+    _register_user(sessions)
+
+    assert _login_once(sessions, "wrong-password") == "invalid"
+
+    with sessions() as db:
+        assert set(db.scalars(select(AuthAttempt.outcome))) == {"failure"}

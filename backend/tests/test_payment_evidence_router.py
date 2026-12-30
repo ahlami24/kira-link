@@ -10,7 +10,7 @@ from app.core.database import get_db
 from app.core.dependencies import get_storage_backend
 from app.main import app
 from app.modules.payments.models import PaymentAttempt, PaymentOrder
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 from tests.test_payment_attempts_router import (
     auth_headers,
     create_payment_dependencies,
@@ -359,3 +359,45 @@ def test_promotion_payment_evidence_upload_and_retrieval(client, db_session, sto
     assert retrieval_response.content == evidence
     assert retrieval_response.headers["content-type"] == "application/pdf"
     assert retrieval_response.headers["cache-control"] == "private, no-store"
+
+
+def _uploaded_evidence(client, db_session, *, owner_is_admin=False):
+    owner, order, method = create_payment_dependencies(db_session)
+    attempt_id = create_attempt(client, db_session, owner, order, method)
+    if owner_is_admin:
+        owner.is_admin = True
+        db_session.flush()
+    assert upload_evidence(client, db_session, attempt_id, owner).status_code == 201
+    return owner, f"/payment-attempts/{attempt_id}/evidence"
+
+
+@pytest.mark.parametrize(
+    ("verified_age", "expected"),
+    [(None, 403), (timedelta(hours=13), 403), (timedelta(hours=1), 200)],
+    ids=["never-verified", "expired", "verified"],
+)
+def test_admin_needs_valid_mfa_for_another_users_evidence(
+    client, db_session, storage, verified_age, expected
+):
+    _, path = _uploaded_evidence(client, db_session)
+    admin = create_other_user(db_session)
+    admin.is_admin = True
+    db_session.flush()
+    headers = auth_headers(db_session, admin)
+    auth_session = db_session.query(AuthSession).filter_by(user_id=admin.id).one()
+    auth_session.admin_mfa_verified_at = (
+        None if verified_age is None else datetime.now(UTC) - verified_age
+    )
+    db_session.commit()
+
+    assert client.get(path, headers=headers).status_code == expected
+
+
+def test_unverified_admin_can_read_their_own_evidence(client, db_session, storage):
+    owner, path = _uploaded_evidence(client, db_session, owner_is_admin=True)
+    headers = auth_headers(db_session, owner)
+    for auth_session in db_session.query(AuthSession).filter_by(user_id=owner.id):
+        auth_session.admin_mfa_verified_at = None
+    db_session.commit()
+
+    assert client.get(path, headers=headers).status_code == 200

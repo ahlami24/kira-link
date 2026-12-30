@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
@@ -11,6 +12,14 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import decode_access_token
+from app.modules.users.admin_authorization import ADMIN_MFA_MAX_AGE as ADMIN_MFA_MAX_AGE
+from app.modules.users.admin_authorization import (
+    AdminMfaRequiredError,
+    AdminRoleRequiredError,
+    AdminSessionInvalidError,
+    has_admin_access,
+    lock_admin,
+)
 from app.modules.users.models import AuthSession, User
 from app.shared.storage.base import StorageBackend
 from app.shared.storage.factory import create_storage_backend
@@ -85,15 +94,7 @@ def get_current_auth_session(
     return _get_auth_session_from_credentials(credentials, db)
 
 
-def get_current_user(
-    credentials: Annotated[
-        HTTPAuthorizationCredentials | None,
-        Depends(bearer_scheme),
-    ],
-    db: Annotated[Session, Depends(get_db)],
-) -> User:
-    auth_session = _get_auth_session_from_credentials(credentials, db)
-
+def _active_user(db: Session, auth_session: AuthSession) -> User:
     user = db.scalar(
         select(User).where(
             User.id == auth_session.user_id,
@@ -111,42 +112,98 @@ def get_current_user(
     return user
 
 
-def get_optional_current_user(
+def get_current_user(
+    auth_session: Annotated[AuthSession, Depends(get_current_auth_session)],
+    db: Annotated[Session, Depends(get_db)],
+) -> User:
+    return _active_user(db, auth_session)
+
+
+def get_optional_auth_session(
     credentials: Annotated[
         HTTPAuthorizationCredentials | None,
         Depends(bearer_scheme),
     ],
     db: Annotated[Session, Depends(get_db)],
-) -> User | None:
+) -> AuthSession | None:
+    """None for anonymous requests. Bad credentials are still rejected."""
     if credentials is None:
         return None
 
-    auth_session = _get_auth_session_from_credentials(credentials, db)
+    return _get_auth_session_from_credentials(credentials, db)
 
-    user = db.scalar(
-        select(User).where(
-            User.id == auth_session.user_id,
-            User.status == "active",
-        )
-    )
 
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired authentication token.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+def get_optional_current_user(
+    auth_session: Annotated[AuthSession | None, Depends(get_optional_auth_session)],
+    db: Annotated[Session, Depends(get_db)],
+) -> User | None:
+    if auth_session is None:
+        return None
 
-    return user
+    return _active_user(db, auth_session)
+
+
+ADMIN_ROLE_REQUIRED = "Administrator privileges required."
+ADMIN_MFA_REQUIRED = "Administrator MFA verification is required."
 
 
 def get_current_admin(
     current_user: Annotated[User, Depends(get_current_user)],
+    auth_session: Annotated[AuthSession, Depends(get_current_auth_session)],
 ) -> User:
     if not current_user.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Administrator privileges required.",
+            detail=ADMIN_ROLE_REQUIRED,
+        )
+
+    if not has_admin_access(current_user, auth_session):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=ADMIN_MFA_REQUIRED,
         )
 
     return current_user
+
+
+# Calling it locks and rechecks the administrator; returns the fresh user.
+AdminAuthorizer = Callable[[], User]
+
+
+def get_current_admin_for_mutation(
+    current_admin: Annotated[User, Depends(get_current_admin)],
+    auth_session: Annotated[AuthSession, Depends(get_current_auth_session)],
+    db: Annotated[Session, Depends(get_db)],
+) -> AdminAuthorizer:
+    """For every route that changes data as an administrator.
+
+    The route must call the result as its first statement. The lock is not taken
+    here because FastAPI can run a dependency and its route on different threads:
+    a lock holder waiting for a thread, while other requests occupy every thread
+    waiting for its lock, stalls the server. `db` is the request's session, so
+    the locks last until the service commits.
+    """
+    user_id, session_id = current_admin.id, auth_session.id
+
+    def authorize() -> User:
+        try:
+            return lock_admin(db, user_id=user_id, session_id=session_id)
+        except AdminSessionInvalidError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired authentication token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from None
+        except AdminRoleRequiredError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=ADMIN_ROLE_REQUIRED
+            ) from None
+        except AdminMfaRequiredError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=ADMIN_MFA_REQUIRED
+            ) from None
+
+    return authorize

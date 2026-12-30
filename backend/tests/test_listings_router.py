@@ -39,6 +39,7 @@ from app.modules.locations.models import (
 )
 from app.modules.users.models import AuthSession, User
 from app.modules.users.phone import normalize_phone_number
+from tests.admin_mfa import verify_admin_sessions
 
 
 @pytest.fixture
@@ -87,6 +88,7 @@ def create_user_headers(db_session, user):
         user_id=user.id,
         expires_at=datetime.now(UTC)
         + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS),
+        admin_mfa_verified_at=datetime.now(UTC) if user.is_admin else None,
     )
     db_session.add(auth_session)
     db_session.commit()
@@ -1542,6 +1544,7 @@ def test_admin_can_retrieve_pending_review_listings(client, db_session):
     admin, headers = register_and_login(client, db_session)
     admin.is_admin = True
     db_session.commit()
+    verify_admin_sessions(db_session, admin)
     property_type, area = create_public_listing_dependencies(db_session)
     listing = create_public_listing(
         db_session,
@@ -1608,6 +1611,7 @@ def test_pending_review_queue_excludes_other_lifecycle_states(client, db_session
     admin, headers = register_and_login(client, db_session)
     admin.is_admin = True
     db_session.commit()
+    verify_admin_sessions(db_session, admin)
     property_type, area = create_public_listing_dependencies(db_session)
 
     for lifecycle_status in [
@@ -1647,6 +1651,7 @@ def test_pending_review_queue_returns_empty_list(client, db_session):
     admin, headers = register_and_login(client, db_session)
     admin.is_admin = True
     db_session.commit()
+    verify_admin_sessions(db_session, admin)
 
     response = client.get(
         "/listings/admin/pending-review",

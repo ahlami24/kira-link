@@ -1,4 +1,5 @@
 import secrets
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select, update
@@ -13,7 +14,9 @@ from app.core.security import (
     hash_refresh_token,
     verify_password,
 )
+from app.modules.users.mfa_service import revoke_live_grants
 from app.modules.users.models import AccountStatusAudit, AuthSession, RefreshToken, User
+from app.modules.users.rate_limit import record_outcome, reserve_password_attempt
 from app.modules.users.schemas import (
     UserLogin,
     UserProfileUpdate,
@@ -97,17 +100,39 @@ def register_user(db: Session, user_data: UserRegister) -> User:
     return user
 
 
-def login_user(db: Session, user_data: UserLogin) -> dict[str, str]:
+def _reject_login(db: Session, attempt_ids: list[uuid.UUID]) -> None:
+    """Commit the failed attempt, then refuse with the generic message."""
+    try:
+        record_outcome(db, attempt_ids, "failure")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    raise InvalidCredentialsError("Incorrect phone number or password.")
+
+
+def login_user(
+    db: Session,
+    user_data: UserLogin,
+    *,
+    source: str | None = None,
+) -> dict[str, str]:
+    attempt_ids = reserve_password_attempt(
+        db, phone_number=user_data.phone_number, source=source
+    )
+
     user = db.scalar(select(User).where(User.phone_number == user_data.phone_number))
 
     if user is None:
         verify_password(user_data.password, DUMMY_PASSWORD_HASH)
-        raise InvalidCredentialsError("Incorrect phone number or password.")
+        _reject_login(db, attempt_ids)
 
-    password_valid = verify_password(user_data.password, user.password_hash)
+    # Kept apart: the locked query below overwrites the attributes on `user`.
+    verified_password_hash = user.password_hash
 
-    if not password_valid:
-        raise InvalidCredentialsError("Incorrect phone number or password.")
+    if not verify_password(user_data.password, verified_password_hash):
+        _reject_login(db, attempt_ids)
 
     # Re-read the status under a row lock held until the session is committed.
     # An account status change either completes first and is seen here, or
@@ -120,9 +145,14 @@ def login_user(db: Session, user_data: UserLogin) -> dict[str, str]:
         .execution_options(populate_existing=True)
     )
 
-    if user is None or not user.is_active:
-        db.rollback()
-        raise InvalidCredentialsError("Incorrect phone number or password.")
+    # A password changed since it was verified must not create a session. An
+    # inactive account counts as a failure so it looks like a wrong password.
+    if (
+        user is None
+        or not user.is_active
+        or user.password_hash != verified_password_hash
+    ):
+        _reject_login(db, attempt_ids)
 
     now = datetime.now(UTC)
     session_expires_at = now + timedelta(days=settings.AUTH_SESSION_EXPIRE_DAYS)
@@ -151,6 +181,7 @@ def login_user(db: Session, user_data: UserLogin) -> dict[str, str]:
     )
 
     try:
+        record_outcome(db, attempt_ids, "success")
         db.commit()
     except Exception:
         db.rollback()
@@ -283,6 +314,96 @@ def refresh_access_tokens(
         "access_token": access_token,
         "refresh_token": new_raw_token,
     }
+
+
+def logout_session(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    session_id: uuid.UUID,
+) -> None:
+    """Revoke this session and any MFA replacement sessions in its lineage."""
+    now = datetime.now(UTC)
+
+    try:
+        user = db.scalar(
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        if user is None:
+            db.rollback()
+            return
+
+        current = db.scalar(
+            select(AuthSession)
+            .where(
+                AuthSession.id == session_id,
+                AuthSession.user_id == user_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+
+        if current is None:
+            db.rollback()
+            return
+
+        # Follow only this session's replacement chain.
+        target_session_ids = []
+        visited = set()
+        next_id = current.id
+
+        while next_id is not None:
+            if next_id in visited:
+                raise RuntimeError("Cycle detected in auth session lineage.")
+
+            visited.add(next_id)
+
+            session = db.scalar(
+                select(AuthSession).where(
+                    AuthSession.id == next_id,
+                    AuthSession.user_id == user_id,
+                )
+            )
+
+            if session is None:
+                raise RuntimeError("Invalid auth session replacement lineage.")
+
+            target_session_ids.append(session.id)
+            next_id = session.replaced_by_session_id
+
+        # Lock order: User -> RefreshToken -> AuthSession.
+        tokens = db.scalars(
+            select(RefreshToken)
+            .where(RefreshToken.session_id.in_(target_session_ids))
+            .order_by(RefreshToken.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+
+        sessions = db.scalars(
+            select(AuthSession)
+            .where(AuthSession.id.in_(target_session_ids))
+            .order_by(AuthSession.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+
+        for token in tokens:
+            if token.revoked_at is None:
+                token.revoked_at = now
+
+        for auth_session in sessions:
+            if auth_session.revoked_at is None:
+                auth_session.revoked_at = now
+                auth_session.revoke_reason = "logout"
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def update_user_profile(
@@ -471,6 +592,7 @@ def change_account_status(
                     revoke_reason=revoke_reason,
                 )
             )
+            revoke_live_grants(db, target.id, now=now)
 
         db.commit()
         db.refresh(target)

@@ -15,10 +15,14 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import (
+    AdminAuthorizer,
     get_current_admin,
+    get_current_admin_for_mutation,
     get_current_user,
+    get_optional_auth_session,
     get_optional_current_user,
     get_storage_backend,
+    has_admin_access,
 )
 from app.modules.listings.photo_validation import (
     InvalidPhotoError,
@@ -95,7 +99,7 @@ from app.modules.listings.service import (
     update_listing_revision,
     upload_listing_photo,
 )
-from app.modules.users.models import User
+from app.modules.users.models import AuthSession, User
 from app.shared.storage.base import StorageBackend
 
 router = APIRouter(
@@ -157,8 +161,9 @@ def list_pending_listing_revisions(
 def approve_listing_endpoint(
     listing_id: UUID,
     db: Session = Depends(get_db),
-    current_admin: User = Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    current_admin = authorize_admin()
     try:
         return approve_listing(db, listing_id, current_admin.id)
     except ListingNotFoundError as exc:
@@ -180,8 +185,9 @@ def approve_listing_endpoint(
 def approve_listing_revision_endpoint(
     revision_id: UUID,
     db: Session = Depends(get_db),
-    current_admin: User = Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    current_admin = authorize_admin()
     try:
         listing_id = get_listing_id_for_revision(db, revision_id)
         revision = approve_listing_revision(
@@ -236,8 +242,9 @@ def reject_listing_revision_endpoint(
     revision_id: UUID,
     rejection: ListingRejectionRequest,
     db: Session = Depends(get_db),
-    current_admin: User = Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    current_admin = authorize_admin()
     try:
         listing_id = get_listing_id_for_revision(db, revision_id)
         return reject_listing_revision(
@@ -324,8 +331,9 @@ def reject_listing_endpoint(
     listing_id: UUID,
     rejection: ListingRejectionRequest,
     db: Session = Depends(get_db),
-    current_admin: User = Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    current_admin = authorize_admin()
     try:
         return reject_listing(
             db,
@@ -778,8 +786,9 @@ def get_admin_listing_photo_config(
 def update_admin_listing_photo_config(
     payload: ListingPhotoConfigUpdate,
     db: Session = Depends(get_db),
-    admin: User = Depends(get_current_admin),
+    authorize_admin: AdminAuthorizer = Depends(get_current_admin_for_mutation),
 ):
+    admin = authorize_admin()
     try:
         return update_listing_photo_config(
             db,
@@ -906,6 +915,7 @@ def retrieve_photo_file(
     listing_id: UUID,
     photo_id: UUID,
     current_user: User | None = Depends(get_optional_current_user),
+    auth_session: AuthSession | None = Depends(get_optional_auth_session),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage_backend),
 ) -> Response:
@@ -917,7 +927,8 @@ def retrieve_photo_file(
             current_user.id if current_user is not None else None,
             storage,
             current_user_is_admin=(
-                current_user.is_admin if current_user is not None else False
+                current_user is not None
+                and has_admin_access(current_user, auth_session)
             ),
         )
     except ListingPhotoNotFoundError as exc:
